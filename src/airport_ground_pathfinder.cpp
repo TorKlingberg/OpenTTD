@@ -441,7 +441,8 @@ AirportGroundPath FindAirportGroundPath(const Station *st, TileIndex start, Tile
 		return result;
 	}
 
-	auto run_pathfind = [&](bool allow_runway_crossing) {
+	auto run_pathfind = [&](bool allow_runway_crossing, bool use_vehicle_stand_avoidance = true) {
+		const Aircraft *path_v = use_vehicle_stand_avoidance ? v : nullptr;
 		AirportGroundPath result;
 
 		std::priority_queue<PathNode, std::vector<PathNode>, std::greater<PathNode>> open_set;
@@ -499,7 +500,7 @@ AirportGroundPath FindAirportGroundPath(const Station *st, TileIndex start, Tile
 				return result;
 			}
 
-			auto neighbors = GetReachableNeighbors(st, current.tile, v, restriction, goal, allow_runway_crossing);
+			auto neighbors = GetReachableNeighbors(st, current.tile, path_v, restriction, goal, allow_runway_crossing);
 			for (const auto &[neighbor, nb_data] : neighbors) {
 				/* Inside the horizon the ban applies; past the first safe stop it lifts. */
 				if (track_horizon && !current.passed_safe_stop && is_avoided(neighbor)) continue;
@@ -554,74 +555,100 @@ AirportGroundPath FindAirportGroundPath(const Station *st, TileIndex start, Tile
 	/* Fallback: allow constrained perpendicular runway crossing. */
 	AirportGroundPath crossing = run_pathfind(true);
 	if (crossing.found && update_cache) {
-		const bool is_new_pair = InsertCrossingCacheKey(crossing_key);
-		if (is_new_pair) {
-			Debug(Facility::Misc, Severity::Warning, "[ModAp] pathfind-crossing-required: from={} to={} cost={} strict_failed",
-				start.base(), goal.base(), crossing.cost);
+		/* Only teach the saved crossing cache when strict routing fails by static layout
+		 * topology alone -- never when strict failed only because an intermediate stand
+		 * was transiently occupied by another aircraft. */
+		const bool layout_requires_crossing = (v == nullptr) || !run_pathfind(false, false).found;
+		if (layout_requires_crossing) {
+			const bool is_new_pair = InsertCrossingCacheKey(crossing_key);
+			if (is_new_pair) {
+				Debug(Facility::Misc, Severity::Warning, "[ModAp] pathfind-crossing-required: from={} to={} cost={} strict_failed",
+					start.base(), goal.base(), crossing.cost);
+			}
 		}
 	}
 	return crossing;
 }
 
-bool CollectShortestPathOneWayTiles(const Station *st, TileIndex start, TileIndex goal, bool allow_runway_crossing, GroundPathRestriction restriction, std::vector<TileIndex> &out, int *out_cost)
+namespace {
+
+struct ShortestPathDag {
+	std::unordered_map<uint32_t, int> g_costs;
+	std::unordered_map<uint32_t, std::vector<TileIndex>> preds;
+	int goal_cost = INT_MAX;
+	bool found = false;
+};
+
+ShortestPathDag BuildShortestPathDag(const Station *st, TileIndex start, TileIndex goal, bool allow_runway_crossing, GroundPathRestriction restriction, bool avoid_other_stands)
 {
-	if (st == nullptr || !IsValidTile(start) || !IsValidTile(goal)) return false;
-	if (!st->TileBelongsToAirport(start) || !st->TileBelongsToAirport(goal)) return false;
-	if (!st->airport.blocks.Test(AirportBlock::Modular)) return false;
+	assert(restriction != GroundPathRestriction::FromAircraft);
+	ShortestPathDag dag;
+	if (st == nullptr || !IsValidTile(start) || !IsValidTile(goal)) return dag;
+	if (!st->TileBelongsToAirport(start) || !st->TileBelongsToAirport(goal)) return dag;
+	if (!st->airport.blocks.Test(AirportBlock::Modular)) return dag;
 
 	if (start == goal) {
-		if (IsOneWayTaxiTile(st, start)) out.push_back(start);
-		if (out_cost != nullptr) *out_cost = 0;
-		return true;
+		dag.g_costs[start.base()] = 0;
+		dag.goal_cost = 0;
+		dag.found = true;
+		return dag;
 	}
 
 	std::priority_queue<PathNode, std::vector<PathNode>, std::greater<PathNode>> open_set;
-	std::unordered_map<uint32_t, int> g_costs;
-	std::unordered_map<uint32_t, std::vector<TileIndex>> preds;
 	uint32_t sequence = 0;
 
 	const int h_start = DistanceManhattan(start, goal);
 	open_set.emplace(start, 0, h_start, sequence++, false);
-	g_costs[start.base()] = 0;
+	dag.g_costs[start.base()] = 0;
 
 	/* DistanceManhattan is consistent with minimum step cost 1, so every node is first
 	 * popped at its optimal g-cost and any node on an optimal path has f_cost <= goal_cost.
 	 * Keep expanding until f_cost exceeds goal_cost so every equal-cost predecessor is
 	 * recorded, regardless of tie-breaking order. */
-	int goal_cost = INT_MAX;
 	while (!open_set.empty()) {
 		const PathNode current = open_set.top();
 		open_set.pop();
 
-		if (current.f_cost > goal_cost) break;
+		if (current.f_cost > dag.goal_cost) break;
 
-		auto best = g_costs.find(current.tile.base());
-		if (best == g_costs.end() || current.g_cost != best->second) continue;
+		auto best = dag.g_costs.find(current.tile.base());
+		if (best == dag.g_costs.end() || current.g_cost != best->second) continue;
 
 		if (current.tile == goal) {
-			if (current.g_cost < goal_cost) goal_cost = current.g_cost;
+			if (current.g_cost < dag.goal_cost) dag.goal_cost = current.g_cost;
 			continue;
 		}
 
 		for (const auto &[neighbor, nb_data] : GetReachableNeighbors(st, current.tile, nullptr, restriction, goal, allow_runway_crossing)) {
+			if (avoid_other_stands && neighbor != goal && IsParkingOnlyTile(nb_data->piece_type)) continue;
+
 			const int tentative_g = current.g_cost + GetGroundStepCost(nb_data, neighbor, goal, allow_runway_crossing);
-			if (tentative_g > goal_cost) continue;
+			if (tentative_g > dag.goal_cost) continue;
 
 			const uint32_t nb_key = neighbor.base();
-			auto it = g_costs.find(nb_key);
-			if (it == g_costs.end() || tentative_g < it->second) {
-				g_costs[nb_key] = tentative_g;
-				preds[nb_key] = {current.tile};
+			auto it = dag.g_costs.find(nb_key);
+			if (it == dag.g_costs.end() || tentative_g < it->second) {
+				dag.g_costs[nb_key] = tentative_g;
+				dag.preds[nb_key] = {current.tile};
 				const int f = tentative_g + DistanceManhattan(neighbor, goal);
-				if (f <= goal_cost) open_set.emplace(neighbor, tentative_g, f, sequence++, false);
+				if (f <= dag.goal_cost) open_set.emplace(neighbor, tentative_g, f, sequence++, false);
 			} else if (tentative_g == it->second) {
-				preds[nb_key].push_back(current.tile);
+				dag.preds[nb_key].push_back(current.tile);
 			}
 		}
 	}
 
-	if (goal_cost == INT_MAX) return false;
-	if (out_cost != nullptr) *out_cost = goal_cost;
+	dag.found = (dag.goal_cost != INT_MAX);
+	return dag;
+}
+
+} // namespace
+
+bool CollectShortestPathOneWayTiles(const Station *st, TileIndex start, TileIndex goal, bool allow_runway_crossing, GroundPathRestriction restriction, std::vector<TileIndex> &out, int *out_cost, bool avoid_other_stands)
+{
+	const ShortestPathDag dag = BuildShortestPathDag(st, start, goal, allow_runway_crossing, restriction, avoid_other_stands);
+	if (!dag.found) return false;
+	if (out_cost != nullptr) *out_cost = dag.goal_cost;
 
 	std::vector<TileIndex> stack{goal};
 	std::unordered_set<uint32_t> visited{goal.base()};
@@ -629,10 +656,74 @@ bool CollectShortestPathOneWayTiles(const Station *st, TileIndex start, TileInde
 		const TileIndex tile = stack.back();
 		stack.pop_back();
 		if (IsOneWayTaxiTile(st, tile)) out.push_back(tile);
-		auto it = preds.find(tile.base());
-		if (it == preds.end()) continue;
+		auto it = dag.preds.find(tile.base());
+		if (it == dag.preds.end()) continue;
 		for (TileIndex prev : it->second) {
 			if (visited.insert(prev.base()).second) stack.push_back(prev);
+		}
+	}
+	return true;
+}
+
+bool CollectShortestPathOneWayQueueEdges(const Station *st, TileIndex start, TileIndex goal, bool allow_runway_crossing, GroundPathRestriction restriction, bool is_departure, bool avoid_other_stands, ShortestPathQueueEdges &out, int *out_cost)
+{
+	const ShortestPathDag dag = BuildShortestPathDag(st, start, goal, allow_runway_crossing, restriction, avoid_other_stands);
+	if (!dag.found) return false;
+	if (out_cost != nullptr) *out_cost = dag.goal_cost;
+
+	/* Walk backward from goal to isolate the optimal-path subgraph. */
+	std::vector<TileIndex> stack{goal};
+	std::unordered_set<uint32_t> on_opt{goal.base()};
+	std::vector<TileIndex> topo;
+	while (!stack.empty()) {
+		const TileIndex tile = stack.back();
+		stack.pop_back();
+		topo.push_back(tile);
+		auto it = dag.preds.find(tile.base());
+		if (it == dag.preds.end()) continue;
+		for (TileIndex prev : it->second) {
+			if (on_opt.insert(prev.base()).second) stack.push_back(prev);
+		}
+	}
+
+	/* Every step cost is at least 1, so ascending g_cost is a topological order. */
+	std::sort(topo.begin(), topo.end(), [&](TileIndex a, TileIndex b) {
+		const int ga = dag.g_costs.at(a.base());
+		const int gb = dag.g_costs.at(b.base());
+		if (ga != gb) return ga < gb;
+		return a.base() < b.base();
+	});
+
+	/* Propagate the set of last-visited safe-stop queue tiles forward across the DAG:
+	 * identical to running QueueUse::AddRoute on every equal-cost shortest path. */
+	std::unordered_map<uint32_t, std::vector<TileIndex>> outgoing_prev;
+	outgoing_prev.reserve(topo.size());
+	for (TileIndex tile : topo) {
+		std::vector<TileIndex> incoming;
+		auto pred_it = dag.preds.find(tile.base());
+		if (pred_it != dag.preds.end()) {
+			for (TileIndex prev : pred_it->second) {
+				auto out_it = outgoing_prev.find(prev.base());
+				if (out_it != outgoing_prev.end()) {
+					incoming.insert(incoming.end(), out_it->second.begin(), out_it->second.end());
+				}
+			}
+			std::sort(incoming.begin(), incoming.end(), [](TileIndex a, TileIndex b) { return a.base() < b.base(); });
+			incoming.erase(std::unique(incoming.begin(), incoming.end()), incoming.end());
+		}
+
+		if (IsOneWayTaxiTile(st, tile)) {
+			out.nodes.push_back(tile);
+			for (TileIndex prev : incoming) {
+				out.edges.emplace_back(prev, tile);
+			}
+			if (is_departure || !IsModularDepartureQueueTile(st, tile)) {
+				outgoing_prev[tile.base()] = {tile};
+			} else {
+				outgoing_prev[tile.base()] = std::move(incoming);
+			}
+		} else {
+			outgoing_prev[tile.base()] = std::move(incoming);
 		}
 	}
 	return true;

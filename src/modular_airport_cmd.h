@@ -734,7 +734,8 @@ bool IsModularLandingEnd(const Station *st, TileIndex tile);
  * reservation bit is consulted.
  *
  * An airport that is not finished -- no runway to land on or none to take off from, or
- * nowhere to park -- yields nothing, as do helipads, which are flown to and from.
+ * nowhere to park -- yields no fixed-wing findings, though helipad-to-hangar queue loops
+ * are still checked whenever both helipads and hangars are present.
  * @param st The station.
  * @return The findings, sorted by tile then problem, without duplicates.
  */

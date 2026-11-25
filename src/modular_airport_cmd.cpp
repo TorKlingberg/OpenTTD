@@ -773,26 +773,32 @@ static std::vector<TileIndex> ComputeModularDepartureQueueTiles(const Station *s
 	if (!takeoff_ends.empty()) {
 		const bool has_large_takeoff = ModularAirportHasSafeRunwayFor(st, false);
 		for (TileIndex stand : stands) {
-			bool any_strict = false;
-			bool any_large_strict = false;
-			for (TileIndex end : takeoff_ends) {
-				if (CollectShortestPathOneWayTiles(st, stand, end, false, GroundPathRestriction::FixedWing, result)) {
-					any_strict = true;
-					if (has_large_takeoff && IsRunwaySafeForLarge(st, end)) any_large_strict = true;
+			/* Trace both the empty-airport routes and the stand-avoiding routes taken when
+			 * other stands are occupied. A stand whose shortest exit does not cross another
+			 * stand yields the exact same path on both passes; one that cuts through another
+			 * stand also marks the bypass queue tiles it falls back to at runtime. */
+			for (bool avoid_other_stands : {false, true}) {
+				bool any_strict = false;
+				bool any_large_strict = false;
+				for (TileIndex end : takeoff_ends) {
+					if (CollectShortestPathOneWayTiles(st, stand, end, false, GroundPathRestriction::FixedWing, result, nullptr, avoid_other_stands)) {
+						any_strict = true;
+						if (has_large_takeoff && IsRunwaySafeForLarge(st, end)) any_large_strict = true;
+					}
 				}
-			}
 
-			/* Match FindModularRunwayTileForTakeoff: fall back to runway crossing for stands
-			 * that cannot reach any takeoff end strictly, and also for large-safe takeoff ends
-			 * when a fast jet on this stand must cross a runway to reach one. */
-			if (!any_strict) {
-				for (TileIndex end : takeoff_ends) {
-					CollectShortestPathOneWayTiles(st, stand, end, true, GroundPathRestriction::FixedWing, result);
-				}
-			} else if (has_large_takeoff && !any_large_strict) {
-				for (TileIndex end : takeoff_ends) {
-					if (IsRunwaySafeForLarge(st, end)) {
-						CollectShortestPathOneWayTiles(st, stand, end, true, GroundPathRestriction::FixedWing, result);
+				/* Match FindModularRunwayTileForTakeoff: fall back to runway crossing for stands
+				 * that cannot reach any takeoff end strictly, and also for large-safe takeoff ends
+				 * when a fast jet on this stand must cross a runway to reach one. */
+				if (!any_strict) {
+					for (TileIndex end : takeoff_ends) {
+						CollectShortestPathOneWayTiles(st, stand, end, true, GroundPathRestriction::FixedWing, result, nullptr, avoid_other_stands);
+					}
+				} else if (has_large_takeoff && !any_large_strict) {
+					for (TileIndex end : takeoff_ends) {
+						if (IsRunwaySafeForLarge(st, end)) {
+							CollectShortestPathOneWayTiles(st, stand, end, true, GroundPathRestriction::FixedWing, result, nullptr, avoid_other_stands);
+						}
 					}
 				}
 			}
@@ -802,10 +808,13 @@ static std::vector<TileIndex> ComputeModularDepartureQueueTiles(const Station *s
 	if (!hangars.empty()) {
 		/* Match FindFreeModularHangar: each stand tries strict first per hangar and falls
 		 * back to runway crossing when strict fails, then takes the cheapest hangar. Merge
-		 * all hangars tied for minimum cost so the set is independent of tile storage order. */
+		 * all hangars tied for minimum cost so the set is independent of tile storage order.
+		 * Also mark the stand-avoiding route to each chosen hangar, because taxi execution
+		 * avoids occupied stands even though hangar selection ignores stand occupancy. */
 		for (TileIndex stand : stands) {
 			int best_cost = INT_MAX;
 			std::vector<TileIndex> best_tiles;
+			std::vector<TileIndex> best_hangars;
 			for (TileIndex hangar : hangars) {
 				std::vector<TileIndex> candidate_tiles;
 				int cost = INT_MAX;
@@ -819,11 +828,20 @@ static std::vector<TileIndex> ComputeModularDepartureQueueTiles(const Station *s
 				if (cost < best_cost) {
 					best_cost = cost;
 					best_tiles = std::move(candidate_tiles);
+					best_hangars = {hangar};
 				} else if (cost == best_cost) {
 					best_tiles.insert(best_tiles.end(), candidate_tiles.begin(), candidate_tiles.end());
+					best_hangars.push_back(hangar);
 				}
 			}
 			result.insert(result.end(), best_tiles.begin(), best_tiles.end());
+			for (TileIndex hangar : best_hangars) {
+				if (!CollectShortestPathOneWayTiles(st, stand, hangar, false,
+						GroundPathRestriction::FixedWing, result, nullptr, true)) {
+					CollectShortestPathOneWayTiles(st, stand, hangar, true,
+							GroundPathRestriction::FixedWing, result, nullptr, true);
+				}
+			}
 		}
 	}
 
@@ -3493,11 +3511,13 @@ bool TryRetargetModularGroundGoal(Aircraft *v, const Station *st)
 			EnsureModularHeliTilesValid(st);
 			alt_goal = st->airport.modular_heli_takeoff_tile;
 			alt_target = MGT_HELI_TAKEOFF_TILE;
-			if (alt_goal == INVALID_TILE) {
+			if (alt_goal == INVALID_TILE ||
+					(IsValidTile(v->tile) && !FindAirportGroundPath(st, v->tile, alt_goal, nullptr, true, false, GroundPathRestriction::None).found)) {
 				/* The computed takeoff tile is gone -- the airport gained a helipad (which
 				 * makes ComputeModularHeliTiles yield nothing), or the tile it pointed at
-				 * stopped qualifying. The goal is saved on the vehicle, so without this it
-				 * would keep a destination that can never be reached, forever and silently.
+				 * stopped qualifying or is unreachable from this wing. The goal is saved on
+				 * the vehicle, so without this it would keep a destination that can never be
+				 * reached, forever and silently.
 				 *
 				 * Re-run the departure ladder instead of just re-reading the cache: a
 				 * takeoff runway if one is usable, otherwise lift off vertically from where
@@ -3511,8 +3531,11 @@ bool TryRetargetModularGroundGoal(Aircraft *v, const Station *st)
 					alt_takeoff_tile = alt_goal;
 					alt_target = MGT_RUNWAY_TAKEOFF;
 				} else if (v->subtype == AIR_HELICOPTER && !st->airport.blocks.Test(AirportBlock::Zeppeliner)) {
-					Debug(Facility::Misc, Severity::Warning, "[ModAp] V{} unit#{} retarget-heli-takeoff: no computed tile or runway, departing vertically from tile={}",
+					Debug(Facility::Misc, Severity::Warning, "[ModAp] V{} unit#{} retarget-heli-takeoff: no reachable computed tile or runway, departing vertically from tile={}",
 						v->index, v->unitnumber, IsValidTile(v->tile) ? v->tile.base() : 0);
+					if (v->vehstatus.Test(VehState::Hidden)) {
+						AircraftLeaveHangar(v, GetModularHangarExitDirection(st, v->tile));
+					}
 					ClearTaxiPathReservation(v, v->tile, true, false);
 					ClearTaxiPathState(v, v->tile);
 					v->ground_path_goal = INVALID_TILE;
@@ -3520,6 +3543,8 @@ bool TryRetargetModularGroundGoal(Aircraft *v, const Station *st)
 					v->taxi_wait_counter = 0;
 					v->state = HELITAKEOFF;
 					return true;
+				} else {
+					alt_goal = INVALID_TILE;
 				}
 			}
 			break;
@@ -3527,7 +3552,7 @@ bool TryRetargetModularGroundGoal(Aircraft *v, const Station *st)
 			return false;
 	}
 
-	if (alt_goal == INVALID_TILE || alt_goal == v->ground_path_goal) {
+	if (alt_goal == INVALID_TILE || (alt_goal == v->ground_path_goal && alt_target == v->modular_ground_target)) {
 		/* Common and benign under contention ("every stand is busy right now"), so this
 		 * is rate-limited chatter rather than a fault. What it must never do is repeat
 		 * forever for the same vehicle: that means the goal is unreachable rather than
@@ -4238,6 +4263,24 @@ bool AirportMoveModular(Aircraft *v, const Station *st)
 			/* Keep existing reservations unless retarget succeeds. */
 			if (TryRetargetModularGroundGoal(v, st)) {
 				v->taxi_wait_counter = 0;
+			} else if (IsValidTile(v->ground_path_goal) && v->landing_chain_path == nullptr &&
+					IsModularSafeStopTile(st, v->tile, INVALID_TILE, IsModularDepartureTarget(v->modular_ground_target)) &&
+					v->x_pos == static_cast<int>(TileX(v->tile) * TILE_SIZE + TILE_SIZE / 2) &&
+					v->y_pos == static_cast<int>(TileY(v->tile) * TILE_SIZE + TILE_SIZE / 2)) {
+				/* Same goal, but our stored route may be stuck behind a blocked tile while a
+				 * reservable bypass exists. Pass INVALID_TILE to IsModularSafeStopTile so
+				 * aircraft waiting on their parked stand or helipad are eligible too, and swap
+				 * only when an immediately reservable route is found so existing reservations
+				 * and waiting state stay intact otherwise. */
+				ReservableRoute alt = FindReservableRoute(v, st, v->tile, v->ground_path_goal,
+						GetGroundOperationRunwayTile(v, st), true, GroundPathRestriction::FromAircraft, v,
+						IsModularDepartureTarget(v->modular_ground_target));
+				if (alt.found && alt.path.valid && alt.path.tiles.size() >= 2 && !alt.path.segments.empty()) {
+					v->taxi_path = std::make_unique<TaxiPath>(std::move(alt.path));
+					v->taxi_path_index = 0;
+					v->taxi_current_segment = FindTaxiSegmentIndex(v->taxi_path.get(), 0);
+					v->taxi_wait_counter = 0;
+				}
 			}
 		}
 		UpdateModularAircraftParkedDirection(v, st);

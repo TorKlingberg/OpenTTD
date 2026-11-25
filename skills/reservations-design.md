@@ -95,11 +95,13 @@ tiles between parallel runways:
 
 1. **Stand-exit queue tiles are safe stops only for departures.** `Airport` lazily caches
    `modular_departure_queue_tiles` behind `MarkLayoutDirty()`: every `one_way_taxi` tile
-   lying on any equal-cost shortest route from a stand to a reachable takeoff runway end
-   (strict first, falling back to runway crossing per stand when needed, including
+   lying on any equal-cost shortest route (both on an empty airport and with other stands
+   excluded, matching runtime stand-avoidance) from a stand to a reachable takeoff runway
+   end (strict first, falling back to runway crossing per stand when needed, including
    large-safe runways for fast jets), **or** from a stand to its cheapest reachable
    hangar(s) (strict first per hangar, falling back to crossing when strict fails,
-   matching `FindFreeModularHangar`). The computation reads static tile metadata only and
+   matching `FindFreeModularHangar`, plus the stand-avoiding routes to those same hangars).
+   The computation reads static tile metadata only and
    never touches `_modular_airport_crossing_required_path_cache`, so it is deterministic
    across multiplayer clients without save/load state. `IsModularSafeStopTile` returns
    `false` for these tiles when `!is_departure`, so non-departures (including arrivals
@@ -328,30 +330,36 @@ hangar is checked for the hangar the game sends the aircraft to
 A way out to a takeoff runway counts if it reaches any takeoff end, including one only
 reachable across another runway: when an occupied stand blocks every strict route,
 `FindModularRunwayTileForTakeoff` falls back to crossing. Where a large-safe runway
-serves takeoffs, a fast jet skips the short ones, so a stand that reaches a large-safe
-end at all must also reach one without crossing a stand. The check does not know what
-traffic the airport gets, so it assumes a jet may park on any stand; a stand only small
-aircraft ever use can be flagged although nothing there would jam.
+serves takeoffs, a fast jet skips the short ones, so a stand or hangar reachable by
+arriving jets must reach a large-safe takeoff end at all (else `NoWayOut`), and a stand
+that reaches one must also reach one without crossing another stand (else `BehindStand`).
+The check does not know what traffic the airport gets, so it assumes a jet may park on
+any stand reachable from a jet-usable landing runway; a stand only small aircraft ever
+use can be flagged although nothing there would jam.
 
 Shared one-way queues between arrivals and stand exits -- whether a stand's aircraft is
-heading for a takeoff runway or for its nearest hangar -- do not deadlock at runtime,
+heading for a takeoff runway or for its nearest hangar, and including stand-avoiding
+bypasses when another stand is occupied -- do not deadlock at runtime,
 because non-departures never stop on stand-exit queue tiles (section 3).
 
 All three findings are certainties about the layout.
 
-What the check does **not** prove: it follows the routes the pathfinder returns on
-an empty airport, starting an arrival at the landing end rather than where it
-actually rolls out. Alternate routes taken round a blocked tile, helicopters, and
-aircraft that cannot use any runway of the airport are outside it, and so is plain
-overload -- more aircraft ordered to an airport than it has safe stops. A layout
+Queue-loop analysis walks all equal-cost shortest paths (both on an empty airport and
+excluding intermediate stands, matching runtime routing when stands are occupied),
+starts arrivals from the runway rollout tiles aircraft actually brake to, includes
+fast-jet crossing routes to large-safe takeoff ends, and checks helipad-to-hangar
+routes. What the check does **not** prove: strictly longer detours taken round a
+transiently blocked non-stand tile, aircraft that cannot use any runway of the airport,
+and plain overload -- more aircraft ordered to an airport than it has safe stops. A layout
 with no findings has not been shown to be deadlock-free, only to be free of the
 shapes known to deadlock.
 
-It reports nothing for an airport with no landing end, no takeoff end or nowhere to
-park: half an airport is not a broken one. The result is cached on `Airport` and
-dropped by `MarkLayoutDirty()`. Game logic never reads it -- it feeds only the
-"Layout problems" lines of the station window's airport stats -- so it is not saved and is free to differ
-between clients.
+It reports no fixed-wing findings for an airport with no landing end, no takeoff end or
+nowhere to park (half an airport is not a broken one), though helipad-to-hangar queue
+loops are still checked whenever both helipads and hangars are present. The result is
+cached on `Airport` and dropped by `MarkLayoutDirty()`. Game logic never reads it -- it
+feeds only the "Layout problems" lines of the station window's airport stats -- so it is
+not saved and is free to differ between clients.
 
 ## 10. Debugging policy
 

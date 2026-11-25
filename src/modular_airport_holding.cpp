@@ -30,6 +30,8 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "safeguards.h"
@@ -572,9 +574,57 @@ static void ComputeModularHeliServiceTile(const Station *st)
 }
 
 /**
+ * Collect all tiles reachable by a helicopter from @p from toward any non-runway target
+ * (layout-pure: no occupancy, no crossing cache). Because GetAirportGroundNeighbours only
+ * inspects @c goal when stepping onto a runway piece, passing INVALID_TILE produces the
+ * exact graph shared by all non-runway targets (stands, hangars, aprons).
+ * @param st The station.
+ * @param from Starting tile.
+ * @param avoid_non_dep_oneway When true, forbid passing through one-way tiles that are not
+ *                             departure-queue tiles (where arrivals may wait and block a
+ *                             departing helicopter).
+ * @return Set of reachable TileIndex::base() values (including @p from).
+ */
+static std::unordered_set<uint32_t> CollectHeliReachableNonRunway(const Station *st, TileIndex from, bool avoid_non_dep_oneway)
+{
+	std::unordered_set<uint32_t> seen{from.base()};
+	std::vector<TileIndex> open{from};
+	while (!open.empty()) {
+		const TileIndex cur = open.back();
+		open.pop_back();
+		for (TileIndex next : GetAirportGroundNeighbours(st, cur, GroundPathRestriction::None, INVALID_TILE, true)) {
+			if (avoid_non_dep_oneway && IsOneWayTaxiTile(st, next) && !IsModularDepartureQueueTile(st, next)) continue;
+			if (seen.insert(next.base()).second) open.push_back(next);
+		}
+	}
+	return seen;
+}
+
+/**
+ * Layout-pure ground reachability check for helicopters to a specific target tile @p to
+ * (used for runway-end targets where @p to grants along-axis entry onto its runway).
+ */
+static bool CanHeliReachTile(const Station *st, TileIndex from, TileIndex to)
+{
+	if (from == to) return true;
+	std::unordered_set<uint32_t> seen{from.base()};
+	std::vector<TileIndex> open{from};
+	while (!open.empty()) {
+		const TileIndex cur = open.back();
+		open.pop_back();
+		for (TileIndex next : GetAirportGroundNeighbours(st, cur, GroundPathRestriction::None, to, true)) {
+			if (next == to) return true;
+			if (seen.insert(next.base()).second) open.push_back(next);
+		}
+	}
+	return false;
+}
+
+/**
  * Compute the best helicopter landing/takeoff tile for a modular airport without helipads.
  * If any helipad exists, both tiles are set to INVALID_TILE (use real helipads).
- * Otherwise, prefer an apron tile not adjacent to buildings, closest to airport center.
+ * Otherwise, prefer an apron tile not adjacent to buildings, reachable to and from stands
+ * (preferring routes free of non-departure one-way tiles), closest to airport center.
  * Fallback: runway ends with appropriate flags.
  */
 static void ComputeModularHeliTiles(const Station *st)
@@ -586,9 +636,17 @@ static void ComputeModularHeliTiles(const Station *st)
 
 	/* If the airport has helipads, helicopters use those directly via
 	 * FindModularLandingTarget -- no computed tile needed. */
+	std::vector<TileIndex> stands;
+	std::vector<TileIndex> hangars;
 	for (const ModularAirportTileData &data : *st->airport.modular_tile_data) {
 		if (IsModularHelipadPiece(data.piece_type)) return;
+		if (data.piece_type == APT_STAND || data.piece_type == APT_STAND_1) {
+			stands.push_back(data.tile);
+		} else if (IsModularHangarPiece(data.piece_type)) {
+			hangars.push_back(data.tile);
+		}
 	}
+	const std::vector<TileIndex> &parking = !stands.empty() ? stands : hangars;
 
 	/* Compute bounding box center. */
 	int min_x = INT_MAX, min_y = INT_MAX, max_x = INT_MIN, max_y = INT_MIN;
@@ -603,9 +661,41 @@ static void ComputeModularHeliTiles(const Station *st)
 	int center_x = (min_x + max_x) / 2;
 	int center_y = (min_y + max_y) / 2;
 
-	/* Step 2: Find best apron/taxiway tile a helicopter may park on. */
-	TileIndex best_apron = INVALID_TILE;
-	int best_apron_dist = INT_MAX;
+	/* Step 2: Find best apron/taxiway tile a helicopter may park on.
+	 * When the airport has parking, prefer an apron that both reaches parking and is
+	 * reachable back from parking without traversing non-departure one-way tiles (where
+	 * fixed-wing arrivals may wait). On ordinary open aprons every candidate ties on
+	 * reachability and breaks ties by distance to center, preserving the same choice. */
+	TileIndex best_shared = INVALID_TILE;
+	int best_shared_clean = -1;
+	int best_shared_to = -1;
+	int best_shared_from = -1;
+	int best_shared_dist = INT_MAX;
+
+	TileIndex best_landing_apron = INVALID_TILE;
+	int best_landing_from = -1;
+	int best_landing_apron_dist = INT_MAX;
+
+	TileIndex best_takeoff_apron = INVALID_TILE;
+	int best_takeoff_clean = -1;
+	int best_takeoff_to = -1;
+	int best_takeoff_apron_dist = INT_MAX;
+
+	TileIndex best_any_apron = INVALID_TILE;
+	int best_any_apron_dist = INT_MAX;
+
+	/* Precompute how many parking tiles can reach each apron tile (cleanly and in general)
+	 * in 2 * |parking| traversals instead of probing each (parking, apron) pair separately. */
+	std::unordered_map<uint32_t, int> reached_cleanly_count;
+	std::unordered_map<uint32_t, int> reached_any_count;
+	for (TileIndex p : parking) {
+		for (uint32_t t : CollectHeliReachableNonRunway(st, p, true)) {
+			reached_cleanly_count[t]++;
+		}
+		for (uint32_t t : CollectHeliReachableNonRunway(st, p, false)) {
+			reached_any_count[t]++;
+		}
+	}
 
 	for (const ModularAirportTileData &data : *st->airport.modular_tile_data) {
 		if (!IsModularHeliParkableApron(st, data)) continue;
@@ -613,23 +703,79 @@ static void ComputeModularHeliTiles(const Station *st)
 		int tx = static_cast<int>(TileX(data.tile));
 		int ty = static_cast<int>(TileY(data.tile));
 		int dist = abs(tx - center_x) + abs(ty - center_y);
-		if (dist < best_apron_dist) {
-			best_apron_dist = dist;
-			best_apron = data.tile;
+
+		if (dist < best_any_apron_dist) {
+			best_any_apron_dist = dist;
+			best_any_apron = data.tile;
+		}
+
+		if (parking.empty()) continue;
+
+		const std::unordered_set<uint32_t> reachable_from_apron = CollectHeliReachableNonRunway(st, data.tile, false);
+		int reaches_parking = 0;
+		for (TileIndex p : parking) {
+			if (reachable_from_apron.contains(p.base())) reaches_parking++;
+		}
+		auto clean_it = reached_cleanly_count.find(data.tile.base());
+		const int reached_cleanly = (clean_it != reached_cleanly_count.end()) ? clean_it->second : 0;
+		auto any_it = reached_any_count.find(data.tile.base());
+		const int reached_any = (any_it != reached_any_count.end()) ? any_it->second : 0;
+
+		if (reaches_parking > 0 && reached_cleanly > 0) {
+			const bool better =
+					(reached_cleanly > best_shared_clean) ||
+					(reached_cleanly == best_shared_clean && reached_any > best_shared_to) ||
+					(reached_cleanly == best_shared_clean && reached_any == best_shared_to && reaches_parking > best_shared_from) ||
+					(reached_cleanly == best_shared_clean && reached_any == best_shared_to && reaches_parking == best_shared_from && dist < best_shared_dist);
+			if (better) {
+				best_shared = data.tile;
+				best_shared_clean = reached_cleanly;
+				best_shared_to = reached_any;
+				best_shared_from = reaches_parking;
+				best_shared_dist = dist;
+			}
+		}
+		if (reaches_parking > 0) {
+			if (reaches_parking > best_landing_from || (reaches_parking == best_landing_from && dist < best_landing_apron_dist)) {
+				best_landing_apron = data.tile;
+				best_landing_from = reaches_parking;
+				best_landing_apron_dist = dist;
+			}
+		}
+		if (reached_cleanly > 0) {
+			const bool better =
+					(reached_cleanly > best_takeoff_clean) ||
+					(reached_cleanly == best_takeoff_clean && reached_any > best_takeoff_to) ||
+					(reached_cleanly == best_takeoff_clean && reached_any == best_takeoff_to && dist < best_takeoff_apron_dist);
+			if (better) {
+				best_takeoff_apron = data.tile;
+				best_takeoff_clean = reached_cleanly;
+				best_takeoff_to = reached_any;
+				best_takeoff_apron_dist = dist;
+			}
 		}
 	}
 
-	if (best_apron != INVALID_TILE) {
-		st->airport.modular_heli_landing_tile = best_apron;
-		st->airport.modular_heli_takeoff_tile = best_apron;
-		Debug(Facility::Misc, Severity::Warning, "[ModAp] Station {} computed heli tile: apron {}", st->index, best_apron.base());
+	if (parking.empty()) {
+		if (best_any_apron != INVALID_TILE) {
+			st->airport.modular_heli_landing_tile = best_any_apron;
+			st->airport.modular_heli_takeoff_tile = best_any_apron;
+			Debug(Facility::Misc, Severity::Warning, "[ModAp] Station {} computed heli tile: apron {}", st->index, best_any_apron.base());
+			return;
+		}
+	} else if (best_shared != INVALID_TILE) {
+		st->airport.modular_heli_landing_tile = best_shared;
+		st->airport.modular_heli_takeoff_tile = best_shared;
+		Debug(Facility::Misc, Severity::Warning, "[ModAp] Station {} computed heli tile: apron {}", st->index, best_shared.base());
 		return;
 	}
 
-	/* Step 3: Fallback -- find runway ends with appropriate flags. */
-	TileIndex best_landing = INVALID_TILE;
+	/* Step 3: Fallback -- find runway ends with appropriate flags for any side that did
+	 * not find a reachable parkable apron. */
+	TileIndex best_landing = best_landing_apron;
 	int best_landing_dist = INT_MAX;
-	TileIndex best_takeoff = INVALID_TILE;
+	TileIndex best_takeoff = best_takeoff_apron;
+	int best_takeoff_rwy_reached = -1;
 	int best_takeoff_dist = INT_MAX;
 
 	for (const ModularAirportTileData &data : *st->airport.modular_tile_data) {
@@ -646,19 +792,33 @@ static void ComputeModularHeliTiles(const Station *st)
 		int ty = static_cast<int>(TileY(data.tile));
 		int dist = abs(tx - center_x) + abs(ty - center_y);
 
-		if ((flags & RUF_LANDING) && dist < best_landing_dist) {
+		if (best_landing_apron == INVALID_TILE && (flags & RUF_LANDING) && dist < best_landing_dist) {
 			best_landing_dist = dist;
 			best_landing = data.tile;
 		}
-		if ((flags & RUF_TAKEOFF) && dist < best_takeoff_dist) {
-			best_takeoff_dist = dist;
-			best_takeoff = data.tile;
+		if (best_takeoff_apron == INVALID_TILE && (flags & RUF_TAKEOFF)) {
+			int reached_by_parking = 0;
+			for (TileIndex p : parking) {
+				if (CanHeliReachTile(st, p, data.tile)) reached_by_parking++;
+			}
+			if (parking.empty() || reached_by_parking > 0) {
+				if (reached_by_parking > best_takeoff_rwy_reached ||
+						(reached_by_parking == best_takeoff_rwy_reached && dist < best_takeoff_dist)) {
+					best_takeoff_rwy_reached = reached_by_parking;
+					best_takeoff_dist = dist;
+					best_takeoff = data.tile;
+				}
+			}
 		}
+	}
+
+	if (best_landing == INVALID_TILE && best_any_apron != INVALID_TILE) {
+		best_landing = best_any_apron;
 	}
 
 	st->airport.modular_heli_landing_tile = best_landing;
 	st->airport.modular_heli_takeoff_tile = best_takeoff;
-	Debug(Facility::Misc, Severity::Warning, "[ModAp] Station {} computed heli tile: landing={} takeoff={} (runway fallback)",
+	Debug(Facility::Misc, Severity::Warning, "[ModAp] Station {} computed heli tile: landing={} takeoff={} (fallback)",
 		st->index,
 		best_landing == INVALID_TILE ? 0 : best_landing.base(),
 		best_takeoff == INVALID_TILE ? 0 : best_takeoff.base());

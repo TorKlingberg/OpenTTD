@@ -15,13 +15,16 @@
  * whether such a ring can form is a property of where the safe stops lie on the routes
  * aircraft take. See "Layouts that can deadlock" in skills/reservations-design.md.
  *
- * Routes are the ones the ground pathfinder returns on an empty airport, which is what
- * aircraft follow when nothing is in their way; alternatives taken round a blocked tile
- * are not considered. The pathfinder reads its crossing-required cache but is never let
- * write it. The only caches the check may fill are pure functions of the layout (the
- * departure-queue tile set and the large-safe runway flags), so filling them here or in
- * the game loop gives the same answer. Nothing else is written: the result feeds the
- * station window's airport stats only.
+ * Queue-loop analysis walks all equal-cost shortest paths (both on an empty airport and
+ * avoiding intermediate stands, matching runtime routing when stands are occupied),
+ * starting arrivals from the runway rollout points aircraft actually brake to, covering
+ * fast-jet crossing routes to large-safe runways, and including helipad-to-hangar loops.
+ * Longer detours taken round a transiently blocked non-stand tile are not considered.
+ * The check never reads or writes the crossing-required path cache. The only caches the
+ * check may fill are pure functions of the layout (the departure-queue tile set and the
+ * large-safe runway flags), so filling them here or in the game loop gives the same
+ * answer. Nothing else is written: the result feeds the station window's airport stats
+ * only.
  */
 
 #include "stdafx.h"
@@ -59,35 +62,6 @@ bool Contains(const TileList &sorted, TileIndex tile)
 }
 
 /**
- * The route an aircraft takes from @p from to @p to with nothing in its way.
- * @param crossing Whether a route to a runway goal may cross another runway. A route to
- *                 anything else falls back to crossing on its own.
- */
-AirportGroundPath FindRoute(const Station *st, TileIndex from, TileIndex to, bool crossing = false)
-{
-	/* Fixed-wing throughout: helicopters fly to and from where they park. */
-	return FindAirportGroundPath(st, from, to, nullptr, crossing, false, GroundPathRestriction::FixedWing);
-}
-
-/**
- * The routes an aircraft on @p from may take to a takeoff end, in the order the game
- * asks: every end without crossing a runway, and only when none can be reached that
- * way, every end with.
- */
-std::vector<AirportGroundPath> FindTakeoffRoutes(const Station *st, TileIndex from, const TileList &takeoff_ends)
-{
-	std::vector<AirportGroundPath> routes;
-	for (bool crossing : {false, true}) {
-		for (TileIndex end : takeoff_ends) {
-			AirportGroundPath path = FindRoute(st, from, end, crossing);
-			if (path.found) routes.push_back(std::move(path));
-		}
-		if (!routes.empty()) break;
-	}
-	return routes;
-}
-
-/**
  * Whether @p to can be reached from @p from without taxiing across any tile of
  * @p closed. Both ends are exempt.
  */
@@ -113,25 +87,87 @@ bool ReachesAvoiding(const Station *st, TileIndex from, TileIndex to, const Tile
 struct QueueUse {
 	std::map<uint32_t, std::set<uint32_t>> next; ///< Queue tile -> queue tiles some route reaches next.
 
-	/**
-	 * Record the wait-for edges between queue tiles along one route.
-	 *
-	 * An aircraft waiting on a safe-stop queue tile @c prev must reserve every later
-	 * one-way tile it crosses to reach its next safe stop, so @c prev gains an edge to
-	 * every one-way tile visited. However, @c prev only advances onto tiles where this
-	 * route's aircraft may actually stop (@p is_departure or a non-departure queue tile):
-	 * a non-departure crossing a stand-exit queue tile never waits there and therefore
-	 * cannot create an outgoing wait-for edge from it.
-	 */
-	void AddRoute(const Station *st, const AirportGroundPath &path, bool is_departure)
+	/** Merge the one-way wait-for nodes and edges collected across all optimal paths. */
+	void Merge(const ShortestPathQueueEdges &graph)
 	{
-		TileIndex prev = INVALID_TILE;
-		for (TileIndex tile : path.tiles) {
-			if (!IsOneWayTaxiTile(st, tile)) continue;
-			this->next[tile.base()];
-			if (prev != INVALID_TILE) this->next[prev.base()].insert(tile.base());
-			if (is_departure || !IsModularDepartureQueueTile(st, tile)) prev = tile;
+		for (TileIndex node : graph.nodes) {
+			this->next[node.base()];
 		}
+		for (const auto &[from, to] : graph.edges) {
+			this->next[from.base()].insert(to.base());
+			this->next[to.base()];
+		}
+	}
+
+	/**
+	 * Record all equal-cost shortest paths from @p from to @p to (strict first, falling
+	 * back to crossing when strict fails), both on an empty airport and with intermediate
+	 * stands/helipads excluded.
+	 * @param[out] out_cost Optional shortest empty-airport cost when reachable.
+	 * @return True if @p to is reachable from @p from on an empty airport.
+	 */
+	bool AddGeneralRoutes(const Station *st, TileIndex from, TileIndex to, GroundPathRestriction restriction, bool is_departure, int *out_cost = nullptr)
+	{
+		bool found_empty = false;
+		for (bool avoid_other_stands : {false, true}) {
+			ShortestPathQueueEdges graph;
+			int cost = 0;
+			bool found = CollectShortestPathOneWayQueueEdges(st, from, to, false, restriction, is_departure, avoid_other_stands, graph, &cost);
+			if (!found) {
+				found = CollectShortestPathOneWayQueueEdges(st, from, to, true, restriction, is_departure, avoid_other_stands, graph, &cost);
+			}
+			if (!found) continue;
+			this->Merge(graph);
+			if (!avoid_other_stands) {
+				found_empty = true;
+				if (out_cost != nullptr) *out_cost = cost;
+			}
+		}
+		return found_empty;
+	}
+
+	/**
+	 * Record takeoff routes from @p from to @p takeoff_ends matching runtime selection:
+	 * strict routes first, crossing fallback when no takeoff end is reachable strictly,
+	 * and large-safe crossing fallback when fast jets must cross a runway to reach a
+	 * large-safe takeoff end. Checked both on an empty airport and avoiding other stands.
+	 * @return True if at least one takeoff end is reachable on an empty airport.
+	 */
+	bool AddTakeoffRoutes(const Station *st, TileIndex from, const TileList &takeoff_ends, bool has_large_takeoff)
+	{
+		bool leaves_empty = false;
+		for (bool avoid_other_stands : {false, true}) {
+			bool any_strict = false;
+			bool any_large_strict = false;
+			bool any_crossing = false;
+			for (TileIndex end : takeoff_ends) {
+				ShortestPathQueueEdges graph;
+				if (CollectShortestPathOneWayQueueEdges(st, from, end, false, GroundPathRestriction::FixedWing, true, avoid_other_stands, graph)) {
+					this->Merge(graph);
+					any_strict = true;
+					if (has_large_takeoff && IsRunwaySafeForLarge(st, end)) any_large_strict = true;
+				}
+			}
+			if (!any_strict) {
+				for (TileIndex end : takeoff_ends) {
+					ShortestPathQueueEdges graph;
+					if (CollectShortestPathOneWayQueueEdges(st, from, end, true, GroundPathRestriction::FixedWing, true, avoid_other_stands, graph)) {
+						this->Merge(graph);
+						any_crossing = true;
+					}
+				}
+			} else if (has_large_takeoff && !any_large_strict) {
+				for (TileIndex end : takeoff_ends) {
+					if (!IsRunwaySafeForLarge(st, end)) continue;
+					ShortestPathQueueEdges graph;
+					if (CollectShortestPathOneWayQueueEdges(st, from, end, true, GroundPathRestriction::FixedWing, true, avoid_other_stands, graph)) {
+						this->Merge(graph);
+					}
+				}
+			}
+			if (!avoid_other_stands && (any_strict || any_crossing)) leaves_empty = true;
+		}
+		return leaves_empty;
 	}
 
 	/** The queue tiles that lie on a cycle of the follows-relation. */
@@ -160,6 +196,35 @@ struct QueueUse {
 	}
 };
 
+/**
+ * Runway tiles where aircraft landing at @p landing_end can finish braking and begin
+ * taxiing off the runway (from 1 tile down for slow aircraft up to the braking cap or
+ * far end for fast jets).
+ */
+TileList GetLandingRolloutStarts(const Station *st, TileIndex landing_end)
+{
+	TileList starts;
+	std::vector<TileIndex> rwy;
+	if (!GetContiguousModularRunwayTiles(st, landing_end, rwy) || rwy.empty()) {
+		starts.push_back(landing_end);
+		return starts;
+	}
+	const auto it = std::find(rwy.begin(), rwy.end(), landing_end);
+	if (it == rwy.end()) {
+		starts.push_back(landing_end);
+		return starts;
+	}
+	const size_t td = static_cast<size_t>(std::distance(rwy.begin(), it));
+	const bool toward_high = (td == 0);
+	const size_t available = toward_high ? (rwy.size() - 1 - td) : td;
+	const size_t max_rolled = std::min<size_t>(LARGE_RUNWAY_LENGTH_TILES - 1, available);
+	for (size_t step = 1; step <= max_rolled; ++step) {
+		starts.push_back(toward_high ? rwy[td + step] : rwy[td - step]);
+	}
+	if (starts.empty()) starts.push_back(landing_end);
+	return starts;
+}
+
 } // namespace
 
 std::vector<ModularLayoutIssue> CheckModularAirportLayout(const Station *st)
@@ -167,12 +232,14 @@ std::vector<ModularLayoutIssue> CheckModularAirportLayout(const Station *st)
 	std::vector<ModularLayoutIssue> issues;
 	if (st == nullptr || st->airport.modular_tile_data == nullptr) return issues;
 
-	TileList landing_ends, takeoff_ends, stands, hangars;
+	TileList landing_ends, takeoff_ends, stands, hangars, helipads;
 	for (const ModularAirportTileData &data : *st->airport.modular_tile_data) {
 		if (data.piece_type == APT_STAND || data.piece_type == APT_STAND_1) {
 			stands.push_back(data.tile);
 		} else if (IsModularHangarPiece(data.piece_type)) {
 			hangars.push_back(data.tile);
+		} else if (IsModularHelipadPiece(data.piece_type)) {
+			helipads.push_back(data.tile);
 		} else if (IsModularRunwayEndPiece(data.piece_type)) {
 			if (IsModularLandingEnd(st, data.tile)) landing_ends.push_back(data.tile);
 			if (IsModularTakeoffEnd(st, data.tile)) takeoff_ends.push_back(data.tile);
@@ -180,85 +247,131 @@ std::vector<ModularLayoutIssue> CheckModularAirportLayout(const Station *st)
 	}
 
 	/* Half an airport is not a broken one. Without somewhere to land, somewhere to take
-	 * off from and somewhere to park there is no traffic to get stuck, and the player
-	 * can see as much. */
-	if (landing_ends.empty() || takeoff_ends.empty() || (stands.empty() && hangars.empty())) return issues;
-
-	SortUnique(stands);
-	TileList parking = stands;
-	parking.insert(parking.end(), hangars.begin(), hangars.end());
-
-	const bool has_large_takeoff = ModularAirportHasSafeRunwayFor(st, false);
+	 * off from and somewhere to park there is no fixed-wing traffic to get stuck; check
+	 * helipad-to-hangar taxi loops whenever both helipads and hangars are present. */
+	const bool check_fixed_wing = !landing_ends.empty() && !takeoff_ends.empty() && (!stands.empty() || !hangars.empty());
+	const bool check_helipads = !helipads.empty() && !hangars.empty();
+	if (!check_fixed_wing && !check_helipads) return issues;
 
 	QueueUse queues;
-	for (TileIndex tile : parking) {
-		bool reached = false;
+
+	if (check_fixed_wing) {
+		SortUnique(stands);
+		TileList parking = stands;
+		parking.insert(parking.end(), hangars.begin(), hangars.end());
+
+		const bool has_large_landing = ModularAirportHasSafeRunwayFor(st, true);
+		const bool has_large_takeoff = ModularAirportHasSafeRunwayFor(st, false);
+		TileList large_takeoff_ends;
+		if (has_large_takeoff) {
+			std::ranges::copy_if(takeoff_ends, std::back_inserter(large_takeoff_ends), [&](TileIndex end) {
+				return IsRunwaySafeForLarge(st, end);
+			});
+		}
+
+		struct LandingRunwayStarts {
+			TileList rollout_tiles;
+			bool jet_usable;
+		};
+		std::vector<LandingRunwayStarts> landing_starts;
+		landing_starts.reserve(landing_ends.size());
 		for (TileIndex end : landing_ends) {
-			const AirportGroundPath path = FindRoute(st, end, tile);
-			if (!path.found) continue;
-			reached = true;
-			queues.AddRoute(st, path, false);
-		}
-
-		bool leaves = false;
-		const bool from_stand = Contains(stands, tile);
-		for (const AirportGroundPath &path : FindTakeoffRoutes(st, tile, takeoff_ends)) {
-			leaves = true;
-			queues.AddRoute(st, path, true);
-		}
-		/* Check stand-free exit against every takeoff end (including crossing-only ends):
-		 * when a strict route is blocked by an occupied stand, FindModularRunwayTileForTakeoff
-		 * falls through to pass 1 and uses a crossing-reachable takeoff end instead. */
-		bool leaves_clear = from_stand && leaves && std::ranges::any_of(takeoff_ends, [&](TileIndex end) {
-			return ReachesAvoiding(st, tile, end, stands);
-		});
-		/* A fast jet skips every short runway while a large-safe one serves takeoffs, so a
-		 * clear way to a short runway is no way out for it. Judged only where the stand
-		 * reaches a large-safe end at all: one it cannot reach is not a stand in the way. */
-		if (leaves_clear && has_large_takeoff) {
-			TileList large_ends;
-			std::ranges::copy_if(takeoff_ends, std::back_inserter(large_ends), [&](TileIndex end) { return IsRunwaySafeForLarge(st, end); });
-			const TileList no_closed;
-			const bool jet_reaches = std::ranges::any_of(large_ends, [&](TileIndex end) {
-				return ReachesAvoiding(st, tile, end, no_closed);
-			});
-			leaves_clear = !jet_reaches || std::ranges::any_of(large_ends, [&](TileIndex end) {
-				return ReachesAvoiding(st, tile, end, stands);
+			landing_starts.push_back({
+				GetLandingRolloutStarts(st, end),
+				!has_large_landing || IsRunwaySafeForLarge(st, end),
 			});
 		}
 
-		if (!reached) issues.push_back({ModularLayoutProblem::Unreachable, tile});
-		if (!leaves) issues.push_back({ModularLayoutProblem::NoWayOut, tile});
-		/* A stand that is the only way through gets parked on, and then it is no way
-		 * through at all: two aircraft that each need the other's stand never move.
-		 * Only one waiting on a stand holds a stand. A stand is no safe stop for an
-		 * aircraft passing over it, so an arrival reserves its way past any stand it
-		 * crosses before it lands, and one leaving a hangar before it leaves the
-		 * hangar, which takes any number of aircraft. Neither waits on a stand. */
-		if (from_stand && leaves && !leaves_clear) issues.push_back({ModularLayoutProblem::BehindStand, tile});
-	}
-
-	/* Aircraft also taxi between stands and hangars, and those routes can close a loop
-	 * the runway routes leave open. */
-	for (TileIndex stand : stands) {
-		/* The hangar an aircraft on the stand is sent to, as FindFreeModularHangar picks
-		 * it: the cheapest route, the first such hangar on a tie. */
-		TileIndex nearest = INVALID_TILE;
-		int nearest_cost = 0;
-		for (TileIndex hangar : hangars) {
-			const AirportGroundPath to_hangar = FindRoute(st, stand, hangar);
-			if (to_hangar.found) {
-				queues.AddRoute(st, to_hangar, false);
-				if (nearest == INVALID_TILE || to_hangar.cost < nearest_cost) {
-					nearest = hangar;
-					nearest_cost = to_hangar.cost;
+		const TileList no_closed;
+		for (TileIndex tile : parking) {
+			bool reached = false;
+			bool jet_arrives = false;
+			for (const LandingRunwayStarts &rwy : landing_starts) {
+				bool rwy_reached = false;
+				for (TileIndex start : rwy.rollout_tiles) {
+					if (queues.AddGeneralRoutes(st, start, tile, GroundPathRestriction::FixedWing, false)) {
+						rwy_reached = true;
+					} else if (!rwy_reached) {
+						/* All tiles on a contiguous runway are mutually connected along its axis,
+						 * so if the first rollout tile cannot reach @p tile, none of the others can. */
+						break;
+					}
+				}
+				if (rwy_reached) {
+					reached = true;
+					if (rwy.jet_usable) jet_arrives = true;
 				}
 			}
-			const AirportGroundPath from_hangar = FindRoute(st, hangar, stand);
-			if (from_hangar.found) queues.AddRoute(st, from_hangar, false);
+
+			const bool from_stand = Contains(stands, tile);
+			const bool leaves = queues.AddTakeoffRoutes(st, tile, takeoff_ends, has_large_takeoff);
+			/* Check stand-free exit against every takeoff end (including crossing-only ends):
+			 * when a strict route is blocked by an occupied stand, FindModularRunwayTileForTakeoff
+			 * falls through to pass 1 and uses a crossing-reachable takeoff end instead. */
+			bool leaves_clear = from_stand && leaves && std::ranges::any_of(takeoff_ends, [&](TileIndex end) {
+				return ReachesAvoiding(st, tile, end, stands);
+			});
+			bool jet_no_way_out = false;
+			/* A fast jet skips every short runway while a large-safe one serves takeoffs, so a
+			 * stand or hangar reachable by arriving jets must reach a large-safe takeoff end at
+			 * all (else NoWayOut), and a stand reaching one must do so without crossing another
+			 * stand (else BehindStand). */
+			if (has_large_takeoff) {
+				const bool jet_reaches = std::ranges::any_of(large_takeoff_ends, [&](TileIndex end) {
+					return ReachesAvoiding(st, tile, end, no_closed);
+				});
+				if (jet_arrives && !jet_reaches) {
+					jet_no_way_out = true;
+				} else if (leaves_clear && jet_reaches) {
+					leaves_clear = std::ranges::any_of(large_takeoff_ends, [&](TileIndex end) {
+						return ReachesAvoiding(st, tile, end, stands);
+					});
+				}
+			}
+
+			if (!reached) issues.push_back({ModularLayoutProblem::Unreachable, tile});
+			if (!leaves || jet_no_way_out) issues.push_back({ModularLayoutProblem::NoWayOut, tile});
+			/* A stand that is the only way through gets parked on, and then it is no way
+			 * through at all: two aircraft that each need the other's stand never move.
+			 * Only one waiting on a stand holds a stand. A stand is no safe stop for an
+			 * aircraft passing over it, so an arrival reserves its way past any stand it
+			 * crosses before it lands, and one leaving a hangar before it leaves the
+			 * hangar, which takes any number of aircraft. Neither waits on a stand. */
+			if (from_stand && leaves && !leaves_clear) issues.push_back({ModularLayoutProblem::BehindStand, tile});
 		}
-		if (nearest != INVALID_TILE && !ReachesAvoiding(st, stand, nearest, stands)) {
-			issues.push_back({ModularLayoutProblem::BehindStand, stand});
+
+		/* Aircraft also taxi between stands and hangars, and those routes can close a loop
+		 * the runway routes leave open. */
+		for (TileIndex stand : stands) {
+			/* The hangar an aircraft on the stand is sent to, as FindFreeModularHangar picks
+			 * it: the cheapest route, the first such hangar on a tie. */
+			TileIndex nearest = INVALID_TILE;
+			int nearest_cost = 0;
+			for (TileIndex hangar : hangars) {
+				int to_cost = 0;
+				if (queues.AddGeneralRoutes(st, stand, hangar, GroundPathRestriction::FixedWing, false, &to_cost)) {
+					if (nearest == INVALID_TILE || to_cost < nearest_cost) {
+						nearest = hangar;
+						nearest_cost = to_cost;
+					}
+				}
+				queues.AddGeneralRoutes(st, hangar, stand, GroundPathRestriction::FixedWing, false);
+			}
+			if (nearest != INVALID_TILE && !ReachesAvoiding(st, stand, nearest, stands)) {
+				issues.push_back({ModularLayoutProblem::BehindStand, stand});
+			}
+		}
+	}
+
+	if (check_helipads) {
+		/* Helicopters fly to and from helipads vertically, so pads cannot strand aircraft
+		 * on runway routes, but taxiing between helipads and hangars can still close a
+		 * one-way queue loop. */
+		for (TileIndex pad : helipads) {
+			for (TileIndex hangar : hangars) {
+				queues.AddGeneralRoutes(st, pad, hangar, GroundPathRestriction::None, false);
+				queues.AddGeneralRoutes(st, hangar, pad, GroundPathRestriction::None, false);
+			}
 		}
 	}
 

@@ -13,6 +13,7 @@
 #include "tile_type.h"
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <vector>
 
 struct Station;
@@ -112,9 +113,45 @@ AirportGroundPath FindAirportGroundPath(const Station *st, TileIndex start, Tile
  * @param restriction Aircraft-type restriction.
  * @param[out] out Vector to append one-way tiles lying on optimal paths.
  * @param[out] out_cost Optional output for the shortest path cost when reachable.
+ * @param avoid_other_stands When true, skip intermediate parking tiles (stands/helipads)
+ *                           other than @p start and @p goal, matching runtime routing
+ *                           when other stands are occupied.
  * @return True if @p goal is reachable from @p start.
  */
-bool CollectShortestPathOneWayTiles(const Station *st, TileIndex start, TileIndex goal, bool allow_runway_crossing, GroundPathRestriction restriction, std::vector<TileIndex> &out, int *out_cost = nullptr);
+bool CollectShortestPathOneWayTiles(const Station *st, TileIndex start, TileIndex goal, bool allow_runway_crossing, GroundPathRestriction restriction, std::vector<TileIndex> &out, int *out_cost = nullptr, bool avoid_other_stands = false);
+
+/**
+ * One-way queue wait-for graph collected across all equal-cost shortest paths.
+ * Each node is a visited one-way tile; each directed edge (from, to) means an aircraft
+ * waiting on safe-stop one-way tile @c from must reserve @c to before reaching its next
+ * safe stop on some optimal path.
+ */
+struct ShortestPathQueueEdges {
+	std::vector<TileIndex> nodes;
+	std::vector<std::pair<TileIndex, TileIndex>> edges;
+};
+
+/**
+ * Collect one-way queue wait-for nodes and edges across all equal-cost shortest paths
+ * from @p start to @p goal, using the exact connectivity and step costs of
+ * FindAirportGroundPath without consulting occupancy or the crossing-required cache.
+ *
+ * Pure function of the static airport layout, independent of tile storage order and A*
+ * tie-breaking. Appends matching nodes and edges to @p out (may contain duplicates).
+ * @param st The station.
+ * @param start Starting tile.
+ * @param goal Goal tile.
+ * @param allow_runway_crossing Whether non-goal runways may be crossed perpendicularly.
+ * @param restriction Aircraft-type restriction.
+ * @param is_departure Whether the routes belong to a departing aircraft (determines which
+ *                     one-way tiles act as safe stops).
+ * @param avoid_other_stands When true, skip intermediate parking tiles (stands/helipads)
+ *                           other than @p start and @p goal.
+ * @param[out] out Graph container to append nodes and edges to.
+ * @param[out] out_cost Optional output for the shortest path cost when reachable.
+ * @return True if @p goal is reachable from @p start.
+ */
+bool CollectShortestPathOneWayQueueEdges(const Station *st, TileIndex start, TileIndex goal, bool allow_runway_crossing, GroundPathRestriction restriction, bool is_departure, bool avoid_other_stands, ShortestPathQueueEdges &out, int *out_cost = nullptr);
 
 /**
  * Whether a stored route can still be driven on the layout as it is now: every tile from

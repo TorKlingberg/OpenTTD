@@ -1786,10 +1786,12 @@ static void HandleModularHangar(Aircraft *v, const Station *st)
 
 	if (v->subtype == AIR_HELICOPTER) {
 		EnsureModularHeliTilesValid(st);
-		if (st->airport.modular_heli_takeoff_tile != INVALID_TILE) {
-			v->ground_path_goal = st->airport.modular_heli_takeoff_tile;
+		const TileIndex heli_takeoff = st->airport.modular_heli_takeoff_tile;
+		if (heli_takeoff != INVALID_TILE &&
+				FindAirportGroundPath(st, v->tile, heli_takeoff, nullptr, true, false, GroundPathRestriction::None).found) {
+			v->ground_path_goal = heli_takeoff;
 			v->modular_ground_target = MGT_HELI_TAKEOFF_TILE;
-			Debug(Facility::Misc, Severity::Notice, "[ModAp] Vehicle {} takeoff target heli_tile={}", v->index, st->airport.modular_heli_takeoff_tile.base());
+			Debug(Facility::Misc, Severity::Notice, "[ModAp] Vehicle {} takeoff target heli_tile={}", v->index, heli_takeoff.base());
 			return;
 		}
 	}
@@ -1938,13 +1940,18 @@ static void HandleModularTerminal(Aircraft *v, const Station *st)
 			return;
 		}
 		EnsureModularHeliTilesValid(st);
-		if (st->airport.modular_heli_takeoff_tile != INVALID_TILE) {
-			if (v->tile == st->airport.modular_heli_takeoff_tile) {
+		const TileIndex heli_takeoff = st->airport.modular_heli_takeoff_tile;
+		if (heli_takeoff != INVALID_TILE) {
+			if (v->tile == heli_takeoff) {
 				v->state = HELITAKEOFF;
 				return;
 			}
-			goal = st->airport.modular_heli_takeoff_tile;
-			target = MGT_HELI_TAKEOFF_TILE;
+			/* Only commit to the computed takeoff apron if this stand can actually reach it;
+			 * otherwise fall through to a takeoff runway or vertical liftoff. */
+			if (FindAirportGroundPath(st, v->tile, heli_takeoff, nullptr, true, false, GroundPathRestriction::None).found) {
+				goal = heli_takeoff;
+				target = MGT_HELI_TAKEOFF_TILE;
+			}
 		}
 	}
 	if (!go_to_hangar && goal == INVALID_TILE) {
