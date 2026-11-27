@@ -171,7 +171,7 @@ static void LogModularHangarDiagnostics(const Station *st, const Aircraft *v, st
 		if (!IsModularHangarPiece(data.piece_type)) continue;
 		hangar_count++;
 
-		const AirportGroundPath path = FindAirportGroundPath(st, v->tile, data.tile, v, false, false);
+		const AirportGroundPath path = FindStaticAirportGroundPath(st, v->tile, data.tile, false);
 		Tile t(data.tile);
 		const bool reserved = IsAirportTile(t) && HasAirportTileReservation(t);
 		const VehicleID reserver = reserved ? GetModularAirportTileReservationOwner(data.tile) : VehicleID::Invalid();
@@ -1788,7 +1788,7 @@ static void HandleModularHangar(Aircraft *v, const Station *st)
 		EnsureModularHeliTilesValid(st);
 		const TileIndex heli_takeoff = st->airport.modular_heli_takeoff_tile;
 		if (heli_takeoff != INVALID_TILE &&
-				FindAirportGroundPath(st, v->tile, heli_takeoff, nullptr, true, false, GroundPathRestriction::None).found) {
+				FindStaticAirportGroundPath(st, v->tile, heli_takeoff, true).found) {
 			v->ground_path_goal = heli_takeoff;
 			v->modular_ground_target = MGT_HELI_TAKEOFF_TILE;
 			Debug(Facility::Misc, Severity::Notice, "[ModAp] Vehicle {} takeoff target heli_tile={}", v->index, heli_takeoff.base());
@@ -1948,7 +1948,7 @@ static void HandleModularTerminal(Aircraft *v, const Station *st)
 			}
 			/* Only commit to the computed takeoff apron if this stand can actually reach it;
 			 * otherwise fall through to a takeoff runway or vertical liftoff. */
-			if (FindAirportGroundPath(st, v->tile, heli_takeoff, nullptr, true, false, GroundPathRestriction::None).found) {
+			if (FindStaticAirportGroundPath(st, v->tile, heli_takeoff, true).found) {
 				goal = heli_takeoff;
 				target = MGT_HELI_TAKEOFF_TILE;
 			}

@@ -103,9 +103,9 @@ If map-level reservation bits affect aircraft movement, the vehicle-side trackin
 
 Ground pathfinding affects simulation.
 
-Any learned path preference, crossing-required pair, or route-selection cache must either be saved or removed. If using A*, define equal-cost queue order explicitly.
+Any learned path preference or route-selection cache that can change path choices must either be saved or removed. If using A*, define equal-cost queue order explicitly.
 
-Diagnostic and debug-only callers of pathfinder helpers must not mutate that cache. `FindAirportGroundPath` takes an `update_cache` flag — pass `false` from any caller that is gated by unsaved state (rate-limit maps, debug-suppression counters). Otherwise, an unsaved gate that fires on the host but not on a freshly-joined client diverges the saved cache and changes future path choices.
+Static (empty-airport) pathfinding (`FindStaticAirportGroundPath`) and dynamic obstacle-avoiding pathfinding (`FindDynamicAirportGroundPath`) are kept strictly separate. `Airport::modular_crossing_required_cache` is a transient per-Airport optimization of static layout topology only: it is cleared on every `Airport::MarkLayoutDirty()`, gated on `!goal_is_runway` for both reads and writes, and never read or written by dynamic searches. Because a cache hit returns the exact same path and cost as running strict -> crossing on the unchanged static layout, it is behaviorally transparent across clients and does not need save/load state.
 
 Stale-reservation cleanup must be deterministic.
 

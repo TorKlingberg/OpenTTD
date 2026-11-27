@@ -1422,14 +1422,14 @@ TEST_CASE("ModularAirportPathfinding")
 		AddModularTile(st, base + TileDiffXY(2, 0), APT_APRON, 0);
 		AddModularTile(st, base + TileDiffXY(3, 0), APT_STAND, 0);
 
-		AirportGroundPath path = FindAirportGroundPath(st, base, base + TileDiffXY(3, 0));
+		AirportGroundPath path = FindStaticAirportGroundPath(st, base, base + TileDiffXY(3, 0));
 		CHECK(path.found);
 		REQUIRE(path.tiles.size() == 4);
 		CHECK(path.tiles[0] == base);
 		CHECK(path.tiles[3] == base + TileDiffXY(3, 0));
 	}
 
-	SECTION("Avoid Occupied Stand") {
+	SECTION("Never Routes Through Intermediate Stand") {
 		AddModularTile(st, base, APT_APRON, 0);
 		AddModularTile(st, base + TileDiffXY(1, 0), APT_STAND, 0); // Intermediate stand
 		AddModularTile(st, base + TileDiffXY(2, 0), APT_APRON, 0);
@@ -1441,41 +1441,24 @@ TEST_CASE("ModularAirportPathfinding")
 
 		TileIndex start = base;
 
-		/* Path with avoidance. */
-		SetupAircraftPool();
-		Aircraft *self = CreateAircraft(VehicleID(1));
-		self->tile = start;
-		self->ground_path_goal = base + TileDiffXY(2, 1);
-		SetModularAirportTileReservationOwner(base + TileDiffXY(1, 0), VehicleID(2));
-
-		AirportGroundPath path = FindAirportGroundPath(st, start, base + TileDiffXY(2, 1), self);
+		/* Even when unoccupied and unreserved, intermediate stands are never transit tiles. */
+		AirportGroundPath path = FindStaticAirportGroundPath(st, start, base + TileDiffXY(2, 1));
 		CHECK(path.found);
 		for (TileIndex t : path.tiles) {
 			CHECK(t != base + TileDiffXY(1, 0));
 		}
 	}
 
-	SECTION("Reserved Stand Blocks When No Alternative Exists") {
+	SECTION("Intermediate Stand Blocks When No Alternative Exists") {
 		AddModularTile(st, base, APT_APRON, 0);
 		AddModularTile(st, base + TileDiffXY(1, 0), APT_STAND, 0);
 		AddModularTile(st, base + TileDiffXY(2, 0), APT_STAND, 0);
 
-		SetupAircraftPool();
-		Aircraft *self = CreateAircraft(VehicleID(3));
-		self->tile = base;
-		self->ground_path_goal = base + TileDiffXY(2, 0);
-
-		/* The owner has to actually exist: a reservation held by a vehicle that does
-		 * not is a dead claim, and the pathfinder deliberately routes past those. */
-		Aircraft *other = CreateAircraft(VehicleID(4));
-		other->tile = base + TileDiffXY(1, 0);
-		SetModularAirportTileReservationOwner(base + TileDiffXY(1, 0), other->index);
-
-		AirportGroundPath path = FindAirportGroundPath(st, base, base + TileDiffXY(2, 0), self);
+		AirportGroundPath path = FindStaticAirportGroundPath(st, base, base + TileDiffXY(2, 0));
 		CHECK_FALSE(path.found);
 	}
 
-	SECTION("Fixed Wing Aircraft Do Not Taxi Across Helipads") {
+	SECTION("Aircraft Do Not Taxi Across Helipads") {
 		/* A single chain apron -> helipad -> apron, with no way around the pad. */
 		AddModularTile(st, base, APT_APRON, 0);
 		AddModularTile(st, base + TileDiffXY(1, 0), APT_HELIPAD_2, 0);
@@ -1484,35 +1467,15 @@ TEST_CASE("ModularAirportPathfinding")
 		const TileIndex pad = base + TileDiffXY(1, 0);
 		const TileIndex far_apron = base + TileDiffXY(2, 0);
 
-		SetupAircraftPool();
-		Aircraft *plane = CreateAircraft(VehicleID(5));
-		plane->tile = base;
-		plane->ground_path_goal = far_apron;
+		/* Helipads are parking tiles, never transit pavement, even when empty. */
+		CHECK_FALSE(FindStaticAirportGroundPath(st, base, far_apron).found);
 
-		Aircraft *heli = CreateAircraft(VehicleID(6));
-		heli->subtype = AIR_HELICOPTER;
-		heli->tile = base;
-		heli->ground_path_goal = far_apron;
-
-		/* The pad is unreserved and unoccupied, so nothing but the type rule stops the
-		 * plane -- this is exactly the case that used to route straight over it. */
-		CHECK_FALSE(FindAirportGroundPath(st, base, far_apron, plane, false, false).found);
-		CHECK(FindAirportGroundPath(st, base, far_apron, heli, false, false).found);
-
-		/* A plane already standing on a pad must still be able to get off it. */
-		CHECK(FindAirportGroundPath(st, pad, far_apron, plane, false, false).found);
-
-		/* The restriction travels independently of the aircraft, so the reachability
-		 * probes (which pass v = nullptr to ignore stand occupancy) get the same answer. */
-		CHECK_FALSE(FindAirportGroundPath(st, base, far_apron, nullptr, false, false, GroundPathRestriction::FixedWing).found);
-		CHECK(FindAirportGroundPath(st, base, far_apron, nullptr, false, false, GroundPathRestriction::None).found);
-
-		CHECK(GetGroundPathRestriction(plane) == GroundPathRestriction::FixedWing);
-		CHECK(GetGroundPathRestriction(heli) == GroundPathRestriction::None);
-		CHECK(GetGroundPathRestriction(nullptr) == GroundPathRestriction::None);
+		/* Starting on or heading to a helipad as the goal is still allowed. */
+		CHECK(FindStaticAirportGroundPath(st, pad, far_apron).found);
+		CHECK(FindStaticAirportGroundPath(st, base, pad).found);
 	}
 
-	SECTION("Fixed Wing Aircraft Detour Around A Helipad") {
+	SECTION("Aircraft Detour Around A Helipad") {
 		/* Same chain, but with a taxiable way around the pad. */
 		AddModularTile(st, base, APT_APRON, 0);
 		AddModularTile(st, base + TileDiffXY(1, 0), APT_HELIPAD_2, 0);
@@ -1521,12 +1484,7 @@ TEST_CASE("ModularAirportPathfinding")
 		AddModularTile(st, base + TileDiffXY(1, 1), APT_APRON, 0);
 		AddModularTile(st, base + TileDiffXY(2, 1), APT_APRON, 0);
 
-		SetupAircraftPool();
-		Aircraft *plane = CreateAircraft(VehicleID(7));
-		plane->tile = base;
-		plane->ground_path_goal = base + TileDiffXY(2, 0);
-
-		AirportGroundPath path = FindAirportGroundPath(st, base, base + TileDiffXY(2, 0), plane, false, false);
+		AirportGroundPath path = FindStaticAirportGroundPath(st, base, base + TileDiffXY(2, 0));
 		REQUIRE(path.found);
 		for (TileIndex t : path.tiles) {
 			CHECK(t != base + TileDiffXY(1, 0));
@@ -1542,8 +1500,8 @@ TEST_CASE("ModularAirportPathfinding")
 		one_way->one_way_taxi = true;
 		one_way->user_taxi_dir_mask = 0x02; // East
 
-		CHECK(FindAirportGroundPath(st, base, base + TileDiffXY(2, 0)).found);
-		CHECK_FALSE(FindAirportGroundPath(st, base + TileDiffXY(2, 0), base).found);
+		CHECK(FindStaticAirportGroundPath(st, base, base + TileDiffXY(2, 0)).found);
+		CHECK_FALSE(FindStaticAirportGroundPath(st, base + TileDiffXY(2, 0), base).found);
 	}
 
 	SECTION("Edge Blocks Prevent Adjacent Taxi Movement") {
@@ -1553,7 +1511,7 @@ TEST_CASE("ModularAirportPathfinding")
 		REQUIRE(left != nullptr);
 		left->edge_block_mask = 0x02; // East
 
-		CHECK_FALSE(FindAirportGroundPath(st, base, base + TileDiffXY(1, 0)).found);
+		CHECK_FALSE(FindStaticAirportGroundPath(st, base, base + TileDiffXY(1, 0)).found);
 	}
 
 	SECTION("Taxi Path Classification") {
@@ -1568,7 +1526,7 @@ TEST_CASE("ModularAirportPathfinding")
 
 		AddModularTile(st, base + TileDiffXY(3, 0), APT_RUNWAY_1, 0); // Runway segment (horizontal)
 
-		TaxiPath path = BuildTaxiPath(st, base, base + TileDiffXY(3, 0));
+		TaxiPath path = BuildStaticTaxiPath(st, base, base + TileDiffXY(3, 0));
 		CHECK(path.valid);
 		/* Segments: apron (free move), one-way, apron (free move), runway. */
 		REQUIRE(path.segments.size() >= 4);
@@ -2913,7 +2871,7 @@ TEST_CASE("ModularAirportLandingChain")
 		dep->modular_takeoff_tile = crossing;
 		dep->ground_path_goal = crossing;
 		dep->modular_ground_target = MGT_RUNWAY_TAKEOFF;
-		dep->taxi_path = std::make_unique<TaxiPath>(BuildTaxiPath(st, near_stand, crossing, dep, false, GroundPathRestriction::FixedWing, {}, true));
+		dep->taxi_path = std::make_unique<TaxiPath>(BuildStaticTaxiPath(st, near_stand, crossing));
 		REQUIRE(dep->taxi_path->valid);
 		dep->taxi_path_index = 0;
 		dep->taxi_current_segment = FindTaxiSegmentIndex(dep->taxi_path.get(), 0);
@@ -3377,8 +3335,7 @@ TEST_CASE("ModularAirportAlternateRoutes")
 
 		/* The alternative exists; it is the diversion that is refused, not the search. */
 		const std::array<TileIndex, 1> avoid{exit_a};
-		const TaxiPath round = BuildTaxiPath(st, rollout, stand, nullptr, false,
-				GroundPathRestriction::FixedWing, avoid);
+		const TaxiPath round = BuildDynamicTaxiPath(st, rollout, stand, avoid, false);
 		REQUIRE(round.valid);
 		REQUIRE(std::find(round.tiles.begin(), round.tiles.end(), exit_b) != round.tiles.end());
 
@@ -3468,8 +3425,7 @@ TEST_CASE("ModularAirportAlternateRoutes")
 
 		/* Verify attempt 1 really visits bad_queue before clean_apron. */
 		const std::array<TileIndex, 1> avoid_direct{blocked};
-		const TaxiPath attempt1 = BuildTaxiPath(st, rwy1_rollout, cross_stand, nullptr, false,
-				GroundPathRestriction::FixedWing, avoid_direct);
+		const TaxiPath attempt1 = BuildDynamicTaxiPath(st, rwy1_rollout, cross_stand, avoid_direct, false);
 		REQUIRE(attempt1.valid);
 		REQUIRE(std::find(attempt1.tiles.begin(), attempt1.tiles.end(), bad_queue) != attempt1.tiles.end());
 
@@ -3579,13 +3535,12 @@ TEST_CASE("ModularAirportAlternateRoutes")
 		build_two_exits();
 		SetupAircraftPool();
 
-		AirportGroundPath plain = FindAirportGroundPath(st, rollout, stand, nullptr, false, false);
+		AirportGroundPath plain = FindStaticAirportGroundPath(st, rollout, stand);
 		REQUIRE(plain.found);
 		CHECK(std::find(plain.tiles.begin(), plain.tiles.end(), exit_a) != plain.tiles.end());
 
 		const std::vector<TileIndex> avoid{exit_a};
-		AirportGroundPath diverted = FindAirportGroundPath(st, rollout, stand, nullptr, false, false,
-				GroundPathRestriction::None, avoid);
+		AirportGroundPath diverted = FindDynamicAirportGroundPath(st, rollout, stand, avoid, false);
 		REQUIRE(diverted.found);
 		CHECK(std::find(diverted.tiles.begin(), diverted.tiles.end(), exit_a) == diverted.tiles.end());
 		CHECK(std::find(diverted.tiles.begin(), diverted.tiles.end(), exit_b) != diverted.tiles.end());
@@ -3600,8 +3555,7 @@ TEST_CASE("ModularAirportAlternateRoutes")
 
 		const TileIndex past_the_queue = base + TileDiffXY(3, 4);
 		const std::vector<TileIndex> avoid{past_the_queue};
-		AirportGroundPath via_b = FindAirportGroundPath(st, rollout, stand, nullptr, false, false,
-				GroundPathRestriction::None, avoid);
+		AirportGroundPath via_b = FindDynamicAirportGroundPath(st, rollout, stand, avoid, false);
 		REQUIRE(via_b.found);
 
 		/* The escape hatch this used to document is closed. Routing from (2,4), the search
@@ -3613,8 +3567,7 @@ TEST_CASE("ModularAirportAlternateRoutes")
 		 * for 46% of permanently-stuck aircraft. Route-local ancestry now prevents the
 		 * repeated tile, so the U-turn is unreachable without globally closing a merge tile.
 		 * Refusing here is the intended answer: the caller waits on the direct route. */
-		AirportGroundPath inside = FindAirportGroundPath(st, base + TileDiffXY(2, 4), stand, nullptr,
-				false, false, GroundPathRestriction::None, avoid);
+		AirportGroundPath inside = FindDynamicAirportGroundPath(st, base + TileDiffXY(2, 4), stand, avoid, false);
 		CHECK_FALSE(inside.found);
 	}
 
@@ -3644,8 +3597,7 @@ TEST_CASE("ModularAirportAlternateRoutes")
 		AddModularTile(st, detour, APT_APRON, 0);
 
 		const std::vector<TileIndex> avoid{blocked};
-		AirportGroundPath path = FindAirportGroundPath(st, merge_start, merge_goal, nullptr,
-				false, false, GroundPathRestriction::None, avoid);
+		AirportGroundPath path = FindDynamicAirportGroundPath(st, merge_start, merge_goal, avoid, false);
 		REQUIRE(path.found);
 		CHECK(std::find(path.tiles.begin(), path.tiles.end(), queue) != path.tiles.end());
 		CHECK(std::find(path.tiles.begin(), path.tiles.end(), merge) != path.tiles.end());
@@ -3742,8 +3694,7 @@ TEST_CASE("ModularAirportAlternateTransitRunway")
 	AddModularTile(st, base + TileDiffXY(4, 5), APT_APRON, 0);
 	AddModularTile(st, goal, APT_STAND, 0);
 
-	AirportGroundPath preferred = FindAirportGroundPath(st, rollout, goal, nullptr,
-			false, false, GroundPathRestriction::FixedWing);
+	AirportGroundPath preferred = FindStaticAirportGroundPath(st, rollout, goal);
 	REQUIRE(preferred.found);
 	const bool uses_a = std::find(preferred.tiles.begin(), preferred.tiles.end(), crossing_a) != preferred.tiles.end();
 	const TileIndex busy = uses_a ? crossing_a : crossing_b;
@@ -3793,7 +3744,7 @@ TEST_CASE("ModularAirportTransitRunwayContract")
 		v->targetairport = st->index;
 		v->tile = start;
 		v->ground_path_goal = goal;
-		TaxiPath path = BuildTaxiPath(st, start, goal, v, true);
+		TaxiPath path = BuildStaticTaxiPath(st, start, goal, true);
 		REQUIRE(path.valid);
 		REQUIRE_FALSE(path.segments.empty());
 		v->taxi_path = std::make_unique<TaxiPath>(std::move(path));
@@ -3862,7 +3813,7 @@ TEST_CASE("ModularAirportTransitRunwayContract")
 		operation->ground_path_goal = takeoff_goal;
 		operation->modular_ground_target = MGT_RUNWAY_TAKEOFF;
 		operation->modular_takeoff_tile = takeoff_goal;
-		TaxiPath operation_path = BuildTaxiPath(st, takeoff_start, takeoff_goal, operation, true);
+		TaxiPath operation_path = BuildStaticTaxiPath(st, takeoff_start, takeoff_goal, true);
 		REQUIRE(operation_path.valid);
 		operation->taxi_path = std::make_unique<TaxiPath>(std::move(operation_path));
 		operation->taxi_path_index = 0;
@@ -4487,7 +4438,7 @@ TEST_CASE("ModularAirportRunwayGoalCrossing")
 		v->tile = start;
 		v->ground_path_goal = goal;
 		v->modular_ground_target = ground_target;
-		TaxiPath path = BuildTaxiPath(st, start, goal, v, true);
+		TaxiPath path = BuildStaticTaxiPath(st, start, goal, true);
 		REQUIRE(path.valid);
 		REQUIRE(path.tiles.back() == goal);
 		v->taxi_path = std::make_unique<TaxiPath>(std::move(path));
@@ -4557,19 +4508,18 @@ TEST_CASE("ModularAirportRunwayGoalCrossing")
 	}
 }
 
-TEST_CASE("ModularAirportSelfReservedStandRouting")
+TEST_CASE("ModularAirportParkingTilesNotTransitable")
 {
 	Map::Allocate(64, 64);
 	TileIndex base = TileXY(10, 10);
 	Station *st = SetupModularAirport(base, 10, 10);
 	REQUIRE(st != nullptr);
 
-	/* Gretown-shaped layout: a helipad whose only non-runway exit is a stand.
-	 *   (2,0) HANGAR  <- goal (service)
+	/* A helipad whose only path to a hangar passes through a stand:
+	 *   (2,0) HANGAR  <- goal
 	 *   (2,1) APRON
-	 *   (2,2) STAND   <- the only way off the helipad
-	 *   (2,3) HELIPAD <- aircraft parks here
-	 * Everything else is left out of the layout, so there is no alternative route. */
+	 *   (2,2) STAND   <- intermediate parking tile (never transitable)
+	 *   (2,3) HELIPAD <- start */
 	AddModularTile(st, base + TileDiffXY(2, 0), APT_DEPOT_SE, 0);
 	AddModularTile(st, base + TileDiffXY(2, 1), APT_APRON, 0);
 	AddModularTile(st, base + TileDiffXY(2, 2), APT_STAND, 0);
@@ -4579,59 +4529,11 @@ TEST_CASE("ModularAirportSelfReservedStandRouting")
 	const TileIndex stand = base + TileDiffXY(2, 2);
 	const TileIndex hangar = base + TileDiffXY(2, 0);
 
-	SECTION("A stand reserved by the aircraft itself does not block its own route") {
-		SetupAircraftPool();
-		Aircraft *v = CreateAircraft(VehicleID(10));
-		v->targetairport = st->index;
-		v->tile = helipad;
-		v->ground_path_goal = hangar;
-
-		/* Reservations outlive the path that created them: the aircraft still holds
-		 * the pass-through stand from an earlier, now-discarded path. */
-		SetTaxiReservation(v, stand);
-		REQUIRE(IsModularAirportTileReservedBy(stand, v->index));
-
-		const AirportGroundPath path = FindAirportGroundPath(st, helipad, hangar, v, false, false);
-		CHECK(path.found);
-	}
-
-	SECTION("A stand reserved by another aircraft still blocks the route") {
-		SetupAircraftPool();
-		Aircraft *other = CreateAircraft(VehicleID(11));
-		other->targetairport = st->index;
-		other->tile = stand;
-		SetTaxiReservation(other, stand);
-
-		Aircraft *v = CreateAircraft(VehicleID(10));
-		v->targetairport = st->index;
-		v->tile = helipad;
-		v->ground_path_goal = hangar;
-
-		const AirportGroundPath path = FindAirportGroundPath(st, helipad, hangar, v, false, false);
-		CHECK_FALSE(path.found);
-	}
-
-	SECTION("A stand reserved by a vehicle that no longer exists does not block") {
-		SetupAircraftPool();
-		Aircraft *other = CreateAircraft(VehicleID(11));
-		other->targetairport = st->index;
-		other->tile = stand;
-		SetTaxiReservation(other, stand);
-		/* Hand the reservation to a vehicle that was never allocated: the state left
-		 * behind when the owner is gone and nothing remains to release the tile. */
-		SetModularAirportTileReservationOwner(stand, VehicleID(99));
-
-		Aircraft *v = CreateAircraft(VehicleID(10));
-		v->targetairport = st->index;
-		v->tile = helipad;
-		v->ground_path_goal = hangar;
-
-		/* The reservation code clears this case (IsTaxiTileReservedByOther); the
-		 * pathfinder may not mutate, so it must at least route past it rather than
-		 * treat a dead claim as a permanent wall. */
-		const AirportGroundPath path = FindAirportGroundPath(st, helipad, hangar, v, false, false);
-		CHECK(path.found);
-	}
+	/* Intermediate stands cannot be transited through, even when completely empty. */
+	CHECK_FALSE(FindStaticAirportGroundPath(st, helipad, hangar).found);
+	/* Direct routes starting on or ending at the stand still work. */
+	CHECK(FindStaticAirportGroundPath(st, helipad, stand).found);
+	CHECK(FindStaticAirportGroundPath(st, stand, hangar).found);
 }
 
 TEST_CASE("ModularAirportHelicopterParkingPolicy")
@@ -4764,7 +4666,7 @@ TEST_CASE("ModularAirportPathSegmentsFollowLayoutEdits")
 	Aircraft *v = CreateAircraft(VehicleID(10));
 	v->targetairport = st->index;
 	v->tile = stand_a;
-	v->taxi_path = std::make_unique<TaxiPath>(BuildTaxiPath(st, stand_a, stand_b, nullptr, false, GroundPathRestriction::None));
+	v->taxi_path = std::make_unique<TaxiPath>(BuildStaticTaxiPath(st, stand_a, stand_b));
 	REQUIRE(v->taxi_path->valid);
 
 	const auto type_of_middle = [&]() {
@@ -4921,7 +4823,7 @@ TEST_CASE("ModularAirportKeepSetHoldsHelicopterLandingChain")
 	v->subtype = AIR_HELICOPTER;
 	v->targetairport = st->index;
 
-	TaxiPath chain = BuildTaxiPath(st, pad, stand, nullptr, false, GetGroundPathRestriction(v));
+	TaxiPath chain = BuildStaticTaxiPath(st, pad, stand);
 	REQUIRE(chain.valid);
 	REQUIRE(chain.tiles.front() == pad);
 
@@ -5072,6 +4974,10 @@ TEST_CASE("ModularAirportUnstackParking")
 	AddModularTile(st, occupied, APT_STAND, 0);
 	AddModularTile(st, free_stand, APT_STAND, 0);
 	AddModularTile(st, pad, APT_HELIPAD_2, 0);
+	/* Apron corridor alongside the parking row so pad is reachable without crossing free_stand. */
+	AddModularTile(st, base + TileDiffXY(1, 1), APT_APRON, 0);
+	AddModularTile(st, base + TileDiffXY(1, 2), APT_APRON, 0);
+	AddModularTile(st, base + TileDiffXY(1, 3), APT_APRON, 0);
 	REQUIRE(ModularAirportHasHelipad(st));
 
 	/* Park a squatter on `occupied` so the arriving aircraft cannot simply stay. */
@@ -5168,9 +5074,9 @@ TEST_CASE("ModularAirportHeliServiceTile")
 
 		/* Landing on the heliport for service is a trap: no ground path off it at
 		 * all, so the helicopter lifts off and re-lands forever. */
-		REQUIRE_FALSE(FindAirportGroundPath(st, heliport, hangar, nullptr).found);
+		REQUIRE_FALSE(FindStaticAirportGroundPath(st, heliport, hangar).found);
 		CHECK(st->airport.modular_heli_service_tile == far_apron);
-		CHECK(FindAirportGroundPath(st, far_apron, hangar, nullptr).found);
+		CHECK(FindStaticAirportGroundPath(st, far_apron, hangar).found);
 	}
 
 	SECTION("The choice is layout-pure: nearest apron wins, crossing cache untouched") {
@@ -5182,43 +5088,51 @@ TEST_CASE("ModularAirportHeliServiceTile")
 		AddModularTile(st, base + TileDiffXY(5, 5), APT_APRON, 0);
 		AddModularTile(st, distant_apron, APT_APRON, 0);
 
-		ClearModularAirportCrossingPathCache();
+		st->airport.MarkLayoutDirty();
 		EnsureModularHeliTilesValid(st);
-		REQUIRE(FindAirportGroundPath(st, distant_apron, hangar, nullptr).found);
+		CHECK(st->airport.modular_crossing_required_cache.empty());
+		REQUIRE(FindStaticAirportGroundPath(st, distant_apron, hangar).found);
 		CHECK(st->airport.modular_heli_service_tile == far_apron);
 
-		/* The probe must not write to the crossing cache. That cache is saved, synced
-		 * state, and this computation runs lazily at a moment each client picks for
-		 * itself -- so a probe that inserted keys would mutate shared state off a
-		 * client-local schedule. FindAirportGroundPath writes by default; the fix is
-		 * that this caller opts out. */
-		ClearModularAirportCrossingPathCache();
-		st->airport.MarkLayoutDirty();
-		EnsureModularHeliTilesValid(st);
-		CHECK(_modular_airport_crossing_required_path_cache.empty());
-
-		/* And the answer must not depend on what the cache already learned. A key here
-		 * sends that pair down the crossing pass, which reports a different cost for an
-		 * unchanged layout -- ranking on cost would let the winner move. */
-		const auto crossing_key = [](TileIndex start, TileIndex goal) {
-			return (static_cast<uint64_t>(start.base()) << 32) | static_cast<uint64_t>(goal.base());
-		};
-		_modular_airport_crossing_required_path_cache.push_back(crossing_key(far_apron, hangar));
-		NormalizeModularAirportCrossingPathCache();
-
-		st->airport.MarkLayoutDirty();
+		/* Pre-seeding the crossing cache does not affect ComputeModularHeliServiceTile (it
+		 * uses pure BFS), and MarkLayoutDirty() clears the per-Airport crossing cache. */
+		st->airport.modular_crossing_required_cache.push_back(
+				(static_cast<uint64_t>(far_apron.base()) << 32) | static_cast<uint64_t>(hangar.base()));
+		st->airport.modular_heli_tiles_dirty = true;
 		EnsureModularHeliTilesValid(st);
 		CHECK(st->airport.modular_heli_service_tile == far_apron);
 
-		ClearModularAirportCrossingPathCache();
+		st->airport.MarkLayoutDirty();
+		CHECK(st->airport.modular_crossing_required_cache.empty());
+		EnsureModularHeliTilesValid(st);
+		CHECK(st->airport.modular_crossing_required_cache.empty());
+		CHECK(st->airport.modular_heli_service_tile == far_apron);
 	}
 
 	SECTION("A helipad that reaches the hangar leaves the normal flow alone") {
 		Station *st = build(true, true, true);
-		REQUIRE(FindAirportGroundPath(st, pad, hangar, nullptr).found);
+		REQUIRE(FindStaticAirportGroundPath(st, pad, hangar).found);
 		EnsureModularHeliTilesValid(st);
 
 		CHECK(st->airport.modular_heli_service_tile == INVALID_TILE);
+	}
+
+	SECTION("A helipad behind a stand cannot reach the hangar and falls back to service tile") {
+		/* Place a stand past an extra apron tile so far_apron(5,4) stays non-adjacent to
+		 * buildings/stands, and put the helipad behind that stand so the only path from the
+		 * helipad to the hangar crosses an intermediate stand. */
+		Station *st = build(false, true, false);
+		const TileIndex mid_apron = base + TileDiffXY(5, 5);
+		const TileIndex blocking_stand = base + TileDiffXY(5, 6);
+		const TileIndex behind_pad = base + TileDiffXY(5, 7);
+		AddModularTile(st, mid_apron, APT_APRON, 0);
+		AddModularTile(st, blocking_stand, APT_STAND, 0);
+		AddModularTile(st, behind_pad, APT_HELIPAD_2, 0);
+		st->airport.MarkLayoutDirty();
+
+		EnsureModularHeliTilesValid(st);
+		CHECK_FALSE(IsModularPadWithHangarAccess(st, behind_pad));
+		CHECK(st->airport.modular_heli_service_tile == far_apron);
 	}
 
 	SECTION("No hangar means there is nothing to route to") {
@@ -5245,8 +5159,8 @@ TEST_CASE("ModularAirportHeliServiceTile")
 		AddModularTile(st, good_pad, APT_HELIPAD_2, 0);
 
 		EnsureModularHeliTilesValid(st);
-		REQUIRE(FindAirportGroundPath(st, good_pad, hangar, nullptr).found);
-		REQUIRE_FALSE(FindAirportGroundPath(st, heliport, hangar, nullptr).found);
+		REQUIRE(FindStaticAirportGroundPath(st, good_pad, hangar).found);
+		REQUIRE_FALSE(FindStaticAirportGroundPath(st, heliport, hangar).found);
 
 		/* Some pad works, so no service tile is needed -- the filter carries this case. */
 		CHECK(st->airport.modular_heli_service_tile == INVALID_TILE);
@@ -5824,9 +5738,8 @@ TEST_CASE("ModularAirportTakeoffRetargetsUnreachableRunway")
 		v->modular_takeoff_tile = runway_a_end;
 		v->ground_path_goal = runway_a_end;
 
-		/* Runway A was a valid pick when it was made; the blocker has since taken the
-		 * only tile connecting the two halves. */
-		REQUIRE_FALSE(FindAirportGroundPath(st, own_stand, runway_a_end, v, true, false).found);
+		/* Runway A is unreachable from own_stand because link_stand is not transitable. */
+		REQUIRE_FALSE(FindStaticAirportGroundPath(st, own_stand, runway_a_end, true).found);
 
 		CHECK(TryRetargetModularGroundGoal(v, st));
 		CHECK(on_runway_b(v->ground_path_goal));
@@ -5871,9 +5784,9 @@ TEST_CASE("ModularAirportDepotOrderOverridesLatchedDeparture")
 	AddLargeRunway(st, base + TileDiffXY(0, 0), 5, 0, RUF_DEFAULT);
 	AddModularTile(st, base + TileDiffXY(0, 1), APT_APRON, 0);
 	AddModularTile(st, base + TileDiffXY(0, 2), APT_APRON, 0);
-	AddModularTile(st, base + TileDiffXY(1, 2), APT_STAND, 0);
+	AddModularTile(st, base + TileDiffXY(1, 2), APT_APRON, 0);
 	AddModularTile(st, base + TileDiffXY(2, 2), APT_STAND, 0);
-	AddModularTile(st, base + TileDiffXY(3, 2), APT_STAND, 0);
+	AddModularTile(st, base + TileDiffXY(3, 2), APT_APRON, 0);
 	AddModularTile(st, base + TileDiffXY(4, 2), APT_APRON, 0);
 
 	const TileIndex own_stand = base + TileDiffXY(2, 2);
@@ -6367,7 +6280,7 @@ TEST_CASE("ModularAirportLayoutEditDropsBrokenRoutes")
 	}
 
 	SECTION("A landing chain through a demolished tile is dropped, one beside it is kept") {
-		v->landing_chain_path = std::make_unique<TaxiPath>(BuildTaxiPath(st, start, goal, nullptr, false, GroundPathRestriction::FixedWing));
+		v->landing_chain_path = std::make_unique<TaxiPath>(BuildStaticTaxiPath(st, start, goal));
 		REQUIRE(v->landing_chain_path->valid);
 		DemolishModularTile(st, base + TileDiffXY(1, 2));
 		REQUIRE(v->landing_chain_path != nullptr);
@@ -6833,11 +6746,10 @@ TEST_CASE("ModularAirportLayoutCheck")
 		});
 	}
 
-	SECTION("A row of stands as the only way to the hangar") {
-		/* The aircraft on the first stand wants the hangar and must cross the second;
-		 * the one on the second wants the runway and must cross the first. Both are
-		 * reported. The hangar is not: an aircraft leaving it waits inside until its
-		 * way out is clear, and an arrival for it waits before it lands. */
+	SECTION("A stand and hangar behind another stand have no runway route") {
+		/* Stands are never transit pavement: the near stand (0,2) connects to the runway
+		 * cleanly, while the far stand (0,3) and hangar (0,4) behind it have neither a
+		 * route from the landing runway nor a way out to the takeoff runway. */
 		CHECK(check({
 			"RRRRRR",
 			".",
@@ -6845,21 +6757,24 @@ TEST_CASE("ModularAirportLayoutCheck")
 			"S",
 			"N",
 		}) == Issues{
-			{ModularLayoutProblem::BehindStand, at(0, 2)},
-			{ModularLayoutProblem::BehindStand, at(0, 3)},
+			{ModularLayoutProblem::Unreachable, at(0, 3)},
+			{ModularLayoutProblem::NoWayOut, at(0, 3)},
+			{ModularLayoutProblem::Unreachable, at(0, 4)},
+			{ModularLayoutProblem::NoWayOut, at(0, 4)},
 		});
 	}
 
-	SECTION("A hangar behind a row of stands along the runway") {
-		/* The hangar's aircraft can only reach the runway across a stand, but they
-		 * take whichever is free and wait in the hangar until one is. The stands'
-		 * aircraft go straight onto the runway, and to the hangar over the apron. */
+	SECTION("A hangar boxed behind a row of stands along the runway has no way out") {
+		/* Arrivals reach the hangar via the one-way v tile at (0,1), but stands are never
+		 * transitable, so the hangar has no taxiway back to the takeoff runway. */
 		CHECK(check({
 			"RRRRRR",
 			"vSSS",
 			"......",
 			"  N",
-		}).empty());
+		}) == Issues{
+			{ModularLayoutProblem::NoWayOut, at(2, 3)},
+		});
 	}
 
 	SECTION("A shared one-way queue is not flagged because non-departures do not wait on it") {
@@ -6968,10 +6883,8 @@ TEST_CASE("ModularAirportLayoutCheck")
 		 *   Row 3:  SS.         (S_back(1,3), S_front(2,3), apron(3,3))
 		 *   Row 4:    .         (apron(3,4))
 		 *   Row 5: RRRR         (0..3, 5: RUF_TAKEOFF | RUF_DIR_LOW -> takeoff end (3,5))
-		 * S_back(1,3) reaches strict end (3,5) only through S_front(2,3), but reaches
-		 * crossing end (3,0) cleanly via (1,2)[rwy] -> (1,1)..(3,1) -> (3,0). Because
-		 * FindModularRunwayTileForTakeoff falls back to pass 1 when S_front is occupied,
-		 * S_back is not BehindStand. */
+		 * S_back(1,3) is adjacent to landing runway (1,2) and reaches crossing takeoff end (3,0)
+		 * cleanly via (1,2)[rwy] -> (1,1)..(3,1) -> (3,0) without crossing S_front(2,3). */
 		Station *st = SetupModularAirport(base, 6, 7);
 		REQUIRE(st != nullptr);
 		AddLargeRunway(st, at(0, 0), 4, 0, RUF_TAKEOFF | RUF_DIR_LOW);
@@ -6997,8 +6910,8 @@ TEST_CASE("ModularAirportLayoutCheck")
 		 *   Row 2:    SS.       (S_back (3,2), S_front (4,2), apron (5,2))
 		 *   Row 3:    .         (apron (3,3))
 		 *   Row 4: RRRR         (0..3, 4: short, takeoff end (3,4))
-		 * S_back reaches the short runway clear of stands, but the large-safe one only
-		 * through S_front. A jet on S_back skips the short runway, so it is behind S_front. */
+		 * Stands are never transitable, so S_back cannot reach the large landing runway
+		 * (Unreachable) and S_front reaches the large runway cleanly. */
 		Station *st = SetupModularAirport(base, 7, 6);
 		REQUIRE(st != nullptr);
 		AddLargeRunway(st, at(0, 0), 6, 0, RUF_LANDING | RUF_TAKEOFF | RUF_DIR_LOW);
@@ -7012,32 +6925,25 @@ TEST_CASE("ModularAirportLayoutCheck")
 		REQUIRE(IsRunwaySafeForLarge(st, at(5, 0)));
 		REQUIRE_FALSE(IsRunwaySafeForLarge(st, at(3, 4)));
 
-		Issues behind;
-		for (const ModularLayoutIssue &i : CheckModularAirportLayout(st)) {
-			if (i.problem == ModularLayoutProblem::BehindStand) behind.push_back(i);
-		}
-		CHECK(behind == Issues{{ModularLayoutProblem::BehindStand, at(3, 2)}});
+		CHECK(CheckModularAirportLayout(st) == Issues{
+			{ModularLayoutProblem::Unreachable, at(3, 2)},
+		});
 
-		/* With takeoffs off the large-safe runway, jets use the short one and S_back is clear.
-		 * (S_front is now the one behind a stand: its only way to the short runway is
-		 * through S_back.) */
+		/* With takeoffs off the large-safe runway, S_front has no way to the short takeoff
+		 * runway because S_back is not transitable. */
 		for (ModularAirportTileData &d : *st->airport.modular_tile_data) {
 			if (TileY(d.tile) == TileY(at(0, 0)) && IsModularRunwayPiece(d.piece_type)) d.runway_flags = RUF_LANDING | RUF_DIR_LOW;
 		}
 		st->airport.MarkLayoutDirty();
-		behind.clear();
-		for (const ModularLayoutIssue &i : CheckModularAirportLayout(st)) {
-			if (i.problem == ModularLayoutProblem::BehindStand) behind.push_back(i);
-		}
-		CHECK(behind == Issues{{ModularLayoutProblem::BehindStand, at(4, 2)}});
+		CHECK(CheckModularAirportLayout(st) == Issues{
+			{ModularLayoutProblem::Unreachable, at(3, 2)},
+			{ModularLayoutProblem::NoWayOut, at(4, 2)},
+		});
 	}
 
-	SECTION("A stand beyond a takeoff queue reached through another stand") {
-		/* The hangar is across the runway from the stands, so its aircraft queue on the
-		 * one-way tiles below the runway, and the far stand at the top left is only
-		 * reached through the near one. An aircraft waiting in the queue holds only the
-		 * queue tile, so the near stand is held only by an aircraft parked on it, which
-		 * leaves by its own way. Nothing is wrong. */
+	SECTION("A stand only reachable through another stand is Unreachable") {
+		/* The far stand at (1,0) can leave via v(0,0), but its only entry was across the
+		 * near stand at (1,1). Because stands are never transitable, (1,0) is Unreachable. */
 		CHECK(check({
 			"vS",
 			".S......",
@@ -7046,7 +6952,9 @@ TEST_CASE("ModularAirportLayoutCheck")
 			"     ^ v",
 			"     ...",
 			"     N",
-		}).empty());
+		}) == Issues{
+			{ModularLayoutProblem::Unreachable, at(1, 0)},
+		});
 	}
 
 	SECTION("A hangar counts as somewhere to park") {
@@ -7122,7 +7030,7 @@ TEST_CASE("ModularAirportDepartureQueueSafeStops")
 		arr->tile = arrival_q;
 		arr->ground_path_goal = far_stand;
 		arr->modular_ground_target = MGT_TERMINAL;
-		arr->taxi_path = std::make_unique<TaxiPath>(BuildTaxiPath(st, arrival_q, far_stand));
+		arr->taxi_path = std::make_unique<TaxiPath>(BuildStaticTaxiPath(st, arrival_q, far_stand));
 		REQUIRE(arr->taxi_path->valid);
 		arr->taxi_path_index = 0;
 		arr->taxi_current_segment = FindTaxiSegmentIndex(arr->taxi_path.get(), 0);
@@ -7143,7 +7051,7 @@ TEST_CASE("ModularAirportDepartureQueueSafeStops")
 		dep->modular_takeoff_tile = takeoff_end;
 		dep->ground_path_goal = takeoff_end;
 		dep->modular_ground_target = MGT_RUNWAY_TAKEOFF;
-		dep->taxi_path = std::make_unique<TaxiPath>(BuildTaxiPath(st, near_stand, takeoff_end, dep, false, GroundPathRestriction::FixedWing, {}, true));
+		dep->taxi_path = std::make_unique<TaxiPath>(BuildStaticTaxiPath(st, near_stand, takeoff_end));
 		REQUIRE(dep->taxi_path->valid);
 		dep->taxi_path_index = 0;
 		dep->taxi_current_segment = FindTaxiSegmentIndex(dep->taxi_path.get(), 0);
@@ -7240,12 +7148,10 @@ TEST_CASE("ModularAirportDepartureQueueSafeStops")
 		REQUIRE(IsModularDepartureQueueTile(st, at(3, 2)));
 
 		const std::array<TileIndex, 1> avoid{at(4, 2)};
-		const AirportGroundPath arr_path = FindAirportGroundPath(st, at(2, 2), at(4, 3), nullptr,
-				false, false, GroundPathRestriction::FixedWing, avoid, false);
+		const AirportGroundPath arr_path = FindDynamicAirportGroundPath(st, at(2, 2), at(4, 3), avoid, false);
 		CHECK_FALSE(arr_path.found);
 
-		const AirportGroundPath dep_path = FindAirportGroundPath(st, at(2, 2), at(4, 3), nullptr,
-				false, false, GroundPathRestriction::FixedWing, avoid, true);
+		const AirportGroundPath dep_path = FindDynamicAirportGroundPath(st, at(2, 2), at(4, 3), avoid, true);
 		CHECK(dep_path.found);
 	}
 
@@ -7279,7 +7185,7 @@ TEST_CASE("ModularAirportDepartureQueueSafeStops")
 		heli->tile = hangar;
 		heli->ground_path_goal = helipad;
 		heli->modular_ground_target = MGT_HELIPAD;
-		heli->taxi_path = std::make_unique<TaxiPath>(BuildTaxiPath(st, hangar, helipad, heli, false, GroundPathRestriction::None));
+		heli->taxi_path = std::make_unique<TaxiPath>(BuildStaticTaxiPath(st, hangar, helipad));
 		REQUIRE(heli->taxi_path->valid);
 		heli->taxi_path_index = 0;
 		heli->taxi_current_segment = FindTaxiSegmentIndex(heli->taxi_path.get(), 0);
@@ -7417,7 +7323,7 @@ TEST_CASE("ModularAirportDepartureQueueSafeStops")
 		arr->tile = arrival_q;
 		arr->ground_path_goal = stand;
 		arr->modular_ground_target = MGT_TERMINAL;
-		arr->taxi_path = std::make_unique<TaxiPath>(BuildTaxiPath(st, arrival_q, stand));
+		arr->taxi_path = std::make_unique<TaxiPath>(BuildStaticTaxiPath(st, arrival_q, stand));
 		REQUIRE(arr->taxi_path->valid);
 		arr->taxi_path_index = 0;
 		arr->taxi_current_segment = FindTaxiSegmentIndex(arr->taxi_path.get(), 0);
@@ -7436,7 +7342,7 @@ TEST_CASE("ModularAirportDepartureQueueSafeStops")
 		to_hangar->tile = stand;
 		to_hangar->ground_path_goal = hangar;
 		to_hangar->modular_ground_target = MGT_HANGAR;
-		to_hangar->taxi_path = std::make_unique<TaxiPath>(BuildTaxiPath(st, stand, hangar));
+		to_hangar->taxi_path = std::make_unique<TaxiPath>(BuildStaticTaxiPath(st, stand, hangar));
 		REQUIRE(to_hangar->taxi_path->valid);
 		to_hangar->taxi_path_index = 0;
 		to_hangar->taxi_current_segment = FindTaxiSegmentIndex(to_hangar->taxi_path.get(), 0);
@@ -7510,7 +7416,6 @@ TEST_CASE("ModularAirportDeadlockPreventionAndDetection")
 
 	const uint8_t saved_plane_speed = _settings_game.vehicle.plane_speed;
 	_settings_game.vehicle.plane_speed = 1;
-	ClearModularAirportCrossingPathCache();
 
 	_engine_pool.CleanPool();
 	const EngineID prop_engine = CreateAircraftEngine(EngineID(0), 0);
@@ -7625,8 +7530,8 @@ TEST_CASE("ModularAirportDeadlockPreventionAndDetection")
 			". RRRRRR .  . ",
 			".        .. v ",
 			".........SS..W",
-			".             ",
-			"RRRRRR        ",
+			".          .  ",
+			"RRRRRR......  ",
 		}, {
 			{2, RUF_LANDING | RUF_DIR_HIGH, true},
 			{6, RUF_TAKEOFF | RUF_DIR_HIGH, true},
@@ -7646,7 +7551,7 @@ TEST_CASE("ModularAirportDeadlockPreventionAndDetection")
 		arr->Next()->engine_type = prop_engine;
 		arr->targetairport = st->index;
 		arr->state = LANDING;
-		/* Goal-less landing must not park on q now that q is on S1's stand-avoiding exit to H. */
+		/* Goal-less landing must not park on q now that q is on S1's exit to H. */
 		CHECK_FALSE(TryReserveLandingChain(arr, st, at(2, 2), INVALID_TILE));
 	}
 
@@ -7659,7 +7564,7 @@ TEST_CASE("ModularAirportDeadlockPreventionAndDetection")
 			".  RRRR    ",
 			".    SS.   ",
 			"...... .   ",
-			" N     .   ",
+			"       .   ",
 			"    RRRR   ",
 		}, {
 			{1, RUF_TAKEOFF | RUF_DIR_LOW, true},
@@ -7863,8 +7768,8 @@ TEST_CASE("ModularAirportDeadlockPreventionAndDetection")
 		const TileIndex ht = st->airport.modular_heli_takeoff_tile;
 		REQUIRE(ht != INVALID_TILE);
 		/* Chosen tile must be reachable from both stands (not the upper apron (2,2) behind v). */
-		CHECK(FindAirportGroundPath(st, at(2, 5), ht, nullptr, false, false, GroundPathRestriction::None).found);
-		CHECK(FindAirportGroundPath(st, at(3, 5), ht, nullptr, false, false, GroundPathRestriction::None).found);
+		CHECK(FindStaticAirportGroundPath(st, at(2, 5), ht).found);
+		CHECK(FindStaticAirportGroundPath(st, at(3, 5), ht).found);
 
 		/* Even if a helicopter already holds an unreachable computed tile goal, retarget escapes. */
 		SetupAircraftPool();
@@ -7873,7 +7778,7 @@ TEST_CASE("ModularAirportDeadlockPreventionAndDetection")
 		heli->modular_ground_target = MGT_HELI_TAKEOFF_TILE;
 		heli->taxi_wait_counter = 128;
 		CHECK(TryRetargetModularGroundGoal(heli, st));
-		CHECK(FindAirportGroundPath(st, heli->tile, heli->ground_path_goal, nullptr, true, false, GroundPathRestriction::None).found);
+		CHECK(FindStaticAirportGroundPath(st, heli->tile, heli->ground_path_goal, true).found);
 
 		/* A hidden helicopter inside a hangar falling back to vertical liftoff must leave the hangar. */
 		Station *st_hangar_only = build_pic({
@@ -7908,7 +7813,7 @@ TEST_CASE("ModularAirportDeadlockPreventionAndDetection")
 		const TileIndex ht = st->airport.modular_heli_takeoff_tile;
 		/* Picks (5,2) on the open right apron instead of (2,2) behind arrival-only v at (0,1). */
 		CHECK(ht == at(5, 2));
-		AirportGroundPath to_ht = FindAirportGroundPath(st, at(2, 5), ht, nullptr, false, false, GroundPathRestriction::None);
+		AirportGroundPath to_ht = FindStaticAirportGroundPath(st, at(2, 5), ht);
 		REQUIRE(to_ht.found);
 		CHECK(std::find(to_ht.tiles.begin(), to_ht.tiles.end(), at(0, 1)) == to_ht.tiles.end());
 
@@ -7962,14 +7867,15 @@ TEST_CASE("ModularAirportDeadlockPreventionAndDetection")
 		CHECK(CheckModularAirportLayout(st_clean).empty());
 	}
 
-	SECTION("6: Transient stand occupancy does not poison crossing-required path cache") {
-		ClearModularAirportCrossingPathCache();
+	SECTION("6: Static crossing cache is layout-pure, invalidated on edits, and isolated from dynamic search") {
+		/* Layout where S(5,4) must cross the landing runway at (4,3) to reach hangar D(4,0)
+		 * until a perimeter apron tile is added at (8,3). */
 		Station *st = build_pic({
 			"    D     ",
 			"    ..... ",
-			"    ^   . ",
-			" RRRRRR . ",
-			" ...SS... ",
+			"    .   . ",
+			" RRRRRR   ",
+			" ....S... ",
 			" .        ",
 			" RRRRRR   ",
 		}, {
@@ -7977,39 +7883,58 @@ TEST_CASE("ModularAirportDeadlockPreventionAndDetection")
 			{6, RUF_TAKEOFF | RUF_DIR_HIGH, true},
 		});
 		CHECK(CheckModularAirportLayout(st).empty());
-		const TileIndex s1 = at(4, 4), s2 = at(5, 4), h = at(4, 0), q = at(4, 2);
+		const TileIndex s = at(5, 4), h = at(4, 0), rwy_takeoff = at(1, 6);
 
-		SetupAircraftPool();
-		Aircraft *blocker_s2 = CreateBlockerOnTile(st, VehicleID(50), s2);
-		Aircraft *p1 = make_ac(VehicleID(10), VehicleID(11), prop_engine, AIR_AIRCRAFT, st, s1);
-		AirportGroundPath crossing_path = FindAirportGroundPath(st, s1, h, p1, false, true, GroundPathRestriction::FixedWing);
+		/* 1. Runway-goal crossing queries must NOT populate the non-runway crossing cache. */
+		AirportGroundPath to_rwy = FindStaticAirportGroundPath(st, h, rwy_takeoff, true);
+		REQUIRE(to_rwy.found);
+		CHECK(st->airport.modular_crossing_required_cache.empty());
+
+		/* 2. Dynamic searches with avoid_tiles must NOT write to the static crossing cache. */
+		const std::array<TileIndex, 1> avoid_cross{at(4, 2)};
+		AirportGroundPath dyn = FindDynamicAirportGroundPath(st, s, h, avoid_cross, false);
+		CHECK_FALSE(dyn.found);
+		CHECK(st->airport.modular_crossing_required_cache.empty());
+
+		/* 3. Static non-runway crossing populates the per-Airport cache, and a warm cache
+		 * hit returns the exact same path and cost as the cold miss. */
+		AirportGroundPath crossing_path = FindStaticAirportGroundPath(st, s, h);
 		REQUIRE(crossing_path.found);
-		CHECK(crossing_path.tiles.size() == 5);
-		/* Strict failed only because S2 was occupied; the saved crossing cache must stay clean. */
-		CHECK(_modular_airport_crossing_required_path_cache.empty());
+		CHECK(st->airport.modular_crossing_required_cache.size() == 1);
+		AirportGroundPath warm_hit = FindStaticAirportGroundPath(st, s, h);
+		REQUIRE(warm_hit.found);
+		CHECK(warm_hit.tiles == crossing_path.tiles);
+		CHECK(warm_hit.cost == crossing_path.cost);
 
-		/* Once S2 empties and q is occupied, p1 immediately routes strictly through S2 to H. */
-		ClearTaxiPathReservation(blocker_s2, INVALID_TILE, true, false);
-		blocker_s2->tile = TileIndex{};
-		CreateBlockerOnTile(st, VehicleID(51), q);
-		p1->ground_path_goal = h;
-		p1->modular_ground_target = MGT_HANGAR;
-		for (int t = 0; t < 120; t++) {
-			TimerGameTick::counter++;
-			if (p1->tile != s1) break;
-			AirportMoveModular(p1, st);
+		/* 4. Editing the layout to add a perimeter bypass at (8,3) + MarkLayoutDirty()
+		 * clears the per-Airport cache so the next query takes the strict perimeter route
+		 * instead of crossing the runway forever. */
+		AddModularTile(st, at(8, 3), APT_APRON, 0);
+		st->airport.MarkLayoutDirty();
+		CHECK(st->airport.modular_crossing_required_cache.empty());
+
+		AirportGroundPath strict_path = FindStaticAirportGroundPath(st, s, h);
+		REQUIRE(strict_path.found);
+		CHECK(st->airport.modular_crossing_required_cache.empty());
+		for (TileIndex t : strict_path.tiles) {
+			const ModularAirportTileData *d = st->airport.GetModularTileData(t);
+			REQUIRE(d != nullptr);
+			CHECK_FALSE(IsModularRunwayPiece(d->piece_type));
 		}
-		CHECK(p1->tile != s1);
-		CHECK(p1->taxi_wait_counter == 0);
-		ClearModularAirportCrossingPathCache();
+
+		/* 5. Dynamic search blocking the perimeter bypass must not poison the static cache. */
+		const std::array<TileIndex, 1> avoid_perimeter{at(8, 3)};
+		AirportGroundPath dyn_cross = FindDynamicAirportGroundPath(st, s, h, avoid_perimeter, false);
+		REQUIRE(dyn_cross.found);
+		CHECK(st->airport.modular_crossing_required_cache.empty());
 	}
 
 	SECTION("7: Waiting aircraft on a safe stop reroutes round a blocked stale taxi_path") {
 		Station *st = build_pic({
 			".RRRRRR    ",
-			",     v    ",
+			",   S v    ",
 			".....>.    ",
-			"  ^ S vD   ",
+			"  ^ , vD   ",
 			"  . .>.....",
 			"  ..<..   .",
 			"  .       .",
@@ -8018,11 +7943,11 @@ TEST_CASE("ModularAirportDeadlockPreventionAndDetection")
 			{0, RUF_LANDING | RUF_TAKEOFF | RUF_DIR_HIGH, true},
 			{7, RUF_LANDING | RUF_DIR_LOW, true},
 		});
-		const TileIndex s = at(4, 3), h = at(7, 3);
+		const TileIndex s = at(4, 1), h = at(7, 3);
 		const TileIndex q1 = at(5, 2), q2 = at(6, 3), q3 = at(4, 5), q4 = at(2, 3);
 
 		SetupAircraftPool();
-		TaxiPath p4_normal = BuildTaxiPath(st, at(2, 7), h, nullptr, false, GroundPathRestriction::FixedWing);
+		TaxiPath p4_normal = BuildStaticTaxiPath(st, at(2, 7), h);
 		REQUIRE(p4_normal.valid);
 		auto it_q4 = std::find(p4_normal.tiles.begin(), p4_normal.tiles.end(), q4);
 		REQUIRE(it_q4 != p4_normal.tiles.end());
@@ -8074,7 +7999,7 @@ TEST_CASE("ModularAirportDeadlockPreventionAndDetection")
 		const TileIndex blocked_lane = at(1, 2);
 		SetupAircraftPool();
 		Aircraft *on_stand = make_ac(VehicleID(30), VehicleID(31), prop_engine, AIR_AIRCRAFT, st_stand, stand);
-		TaxiPath stale = BuildTaxiPath(st_stand, stand, hangar, nullptr, false, GroundPathRestriction::FixedWing);
+		TaxiPath stale = BuildStaticTaxiPath(st_stand, stand, hangar);
 		REQUIRE(stale.valid);
 		REQUIRE(std::find(stale.tiles.begin(), stale.tiles.end(), blocked_lane) != stale.tiles.end());
 		on_stand->ground_path_goal = hangar;

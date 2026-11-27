@@ -434,6 +434,7 @@ struct Airport : public TileArea {
 	mutable bool modular_layout_issues_dirty = true; ///< Whether modular_layout_issues needs recompute
 	mutable std::vector<TileIndex> modular_departure_queue_tiles; ///< Sorted one-way tiles on shortest stand-exit routes (to takeoff ends and nearest hangars); only meaningful while !modular_departure_queue_tiles_dirty
 	mutable bool modular_departure_queue_tiles_dirty = true; ///< Whether modular_departure_queue_tiles needs recompute
+	mutable std::vector<uint64_t> modular_crossing_required_cache; ///< Sorted (start, goal) pairs that statically require a runway crossing; cleared by MarkLayoutDirty()
 
 	/**
 	 * Invalidate every cache derived from the modular tile layout. Call this from
@@ -458,6 +459,7 @@ struct Airport : public TileArea {
 		this->modular_large_safe_runway_dirty = true;
 		this->modular_layout_issues_dirty = true;
 		this->modular_departure_queue_tiles_dirty = true;
+		this->modular_crossing_required_cache.clear();
 	}
 
 	/**

@@ -14,7 +14,6 @@
 #include "map_func.h"
 #include "modular_airport_cmd.h"
 #include "station_base.h"
-#include "aircraft.h"
 #include "station_map.h"
 #include "tile_map.h"
 #include "table/airporttile_ids.h"
@@ -25,72 +24,45 @@
 
 #include "safeguards.h"
 
-/** Maximum number of iterations for pathfinding (prevent infinite loops) */
-static const int MAX_PATHFINDER_ITERATIONS = 1000;
-static const size_t MAX_CROSSING_CACHE_SIZE = 4096;
-static const int PASS_THROUGH_STAND_PENALTY = 5;
-std::vector<uint64_t> _modular_airport_crossing_required_path_cache;
+/** Maximum number of iterations for pathfinding (prevent infinite loops). */
+static constexpr int MAX_PATHFINDER_ITERATIONS = 1000;
+/** Cap on per-Airport static crossing-required cache size. */
+static constexpr size_t MAX_CROSSING_CACHE_SIZE = 4096;
 
-/** Bit in a crossing-cache key marking a route planned under the fixed-wing restriction. */
-static constexpr uint64_t CROSSING_CACHE_FIXED_WING = 1ULL << 63;
-
-static uint64_t BuildCrossingCacheKey(TileIndex start, TileIndex goal, GroundPathRestriction restriction)
+static uint64_t BuildCrossingCacheKey(TileIndex start, TileIndex goal)
 {
-	/* The two restrictions are separate routing worlds -- a pair that only a runway
-	 * crossing connects for a fixed-wing aircraft may have an ordinary strict route for
-	 * a helicopter, which taxis across helipads. Keying them together would teach one
-	 * the other's failures. A tile index never reaches bit 31 (the largest map is
-	 * 4096x4096), so the top bit of the key is free to carry the distinction. */
-	uint64_t key = (static_cast<uint64_t>(start.base()) << 32) | static_cast<uint64_t>(goal.base());
-	if (restriction == GroundPathRestriction::FixedWing) key |= CROSSING_CACHE_FIXED_WING;
-	return key;
+	return (static_cast<uint64_t>(start.base()) << 32) | static_cast<uint64_t>(goal.base());
 }
 
-void NormalizeModularAirportCrossingPathCache()
+static bool HasCrossingCacheKey(const std::vector<uint64_t> &cache, uint64_t key)
 {
-	std::sort(_modular_airport_crossing_required_path_cache.begin(), _modular_airport_crossing_required_path_cache.end());
-	_modular_airport_crossing_required_path_cache.erase(
-			std::unique(_modular_airport_crossing_required_path_cache.begin(), _modular_airport_crossing_required_path_cache.end()),
-			_modular_airport_crossing_required_path_cache.end());
-	if (_modular_airport_crossing_required_path_cache.size() > MAX_CROSSING_CACHE_SIZE) {
-		_modular_airport_crossing_required_path_cache.clear();
+	return std::binary_search(cache.begin(), cache.end(), key);
+}
+
+static void EraseCrossingCacheKey(std::vector<uint64_t> &cache, uint64_t key)
+{
+	auto it = std::lower_bound(cache.begin(), cache.end(), key);
+	if (it != cache.end() && *it == key) {
+		cache.erase(it);
 	}
 }
 
-void ClearModularAirportCrossingPathCache()
+static bool InsertCrossingCacheKey(std::vector<uint64_t> &cache, uint64_t key)
 {
-	_modular_airport_crossing_required_path_cache.clear();
-}
-
-static bool HasCrossingCacheKey(uint64_t key)
-{
-	return std::binary_search(_modular_airport_crossing_required_path_cache.begin(), _modular_airport_crossing_required_path_cache.end(), key);
-}
-
-static void EraseCrossingCacheKey(uint64_t key)
-{
-	auto it = std::lower_bound(_modular_airport_crossing_required_path_cache.begin(), _modular_airport_crossing_required_path_cache.end(), key);
-	if (it != _modular_airport_crossing_required_path_cache.end() && *it == key) {
-		_modular_airport_crossing_required_path_cache.erase(it);
-	}
-}
-
-static bool InsertCrossingCacheKey(uint64_t key)
-{
-	auto it = std::lower_bound(_modular_airport_crossing_required_path_cache.begin(), _modular_airport_crossing_required_path_cache.end(), key);
-	if (it != _modular_airport_crossing_required_path_cache.end() && *it == key) return false;
-	_modular_airport_crossing_required_path_cache.insert(it, key);
-	if (_modular_airport_crossing_required_path_cache.size() > MAX_CROSSING_CACHE_SIZE) _modular_airport_crossing_required_path_cache.clear();
+	auto it = std::lower_bound(cache.begin(), cache.end(), key);
+	if (it != cache.end() && *it == key) return false;
+	cache.insert(it, key);
+	if (cache.size() > MAX_CROSSING_CACHE_SIZE) cache.clear();
 	return true;
 }
 
 /** Node in the A* search */
 struct PathNode {
-	TileIndex tile;      ///< Tile position
-	int g_cost;          ///< Cost from start to this node
-	int f_cost;          ///< Estimated total cost (g_cost + heuristic)
-	uint32_t sequence;    ///< Deterministic insertion order for equal-cost ties
-	bool passed_safe_stop = false; ///< Route so far has reached a safe stop; see the avoid-set note in FindAirportGroundPath
+	TileIndex tile;                ///< Tile position
+	int g_cost;                    ///< Cost from start to this node
+	int f_cost;                    ///< Estimated total cost (g_cost + heuristic)
+	uint32_t sequence;             ///< Deterministic insertion order for equal-cost ties
+	bool passed_safe_stop = false; ///< Route so far has reached a safe stop (dynamic avoid-set horizon)
 
 	PathNode(TileIndex t, int g, int f, uint32_t seq, bool passed = false) : tile(t), g_cost(g), f_cost(f), sequence(seq), passed_safe_stop(passed) {}
 
@@ -120,22 +92,11 @@ static bool IsNonTaxiableBuilding(ModularAirportPieceID piece_type)
 	}
 }
 
-
 /**
- * Restriction implied by an aircraft.
- * @param v The aircraft, or nullptr.
- * @return FixedWing for a fixed-wing aircraft, None otherwise.
- */
-GroundPathRestriction GetGroundPathRestriction(const Aircraft *v)
-{
-	if (v == nullptr || v->subtype == AIR_HELICOPTER) return GroundPathRestriction::None;
-	return GroundPathRestriction::FixedWing;
-}
-
-/**
- * Check if a piece type is an aircraft parking tile that should not be used as pass-through route.
+ * Check if a piece type is an exclusive aircraft parking tile (stand or helipad)
+ * that may only be a route's start or goal, never an intermediate transit tile.
  * @param piece_type The airport piece type.
- * @return True if this tile is parking-only (stand variants).
+ * @return True if this tile is parking-only.
  */
 static bool IsParkingOnlyTile(ModularAirportPieceID piece_type)
 {
@@ -178,19 +139,19 @@ static bool IsSameContiguousRunway(const Station *st, TileIndex a, TileIndex b)
 }
 
 /**
- * Check if two tiles can be connected based on taxi directions.
+ * Pure static layout connectivity between two adjacent tiles.
+ * Never inspects live aircraft positions, occupancy, or tile reservations.
  * @param st The station.
  * @param from Source tile.
  * @param to Destination tile.
  * @param from_data Tile data for @p from.
  * @param to_data Tile data for @p to.
- * @param v The aircraft (optional, for stand avoidance).
- * @param restriction Aircraft-type restriction.
  * @param goal The pathfinder goal, if any.
  * @param allow_runway_crossing Whether the constrained runway-crossing fallback is active.
- * @return True if connection is allowed.
+ * @param allow_parking_endpoints Whether parking tiles may be entered as terminal endpoints.
+ * @return True if connection is allowed by static layout topology.
  */
-static bool CanTilesConnect(const Station *st, TileIndex from, TileIndex to, const ModularAirportTileData *from_data, const ModularAirportTileData *to_data, const Aircraft *v, GroundPathRestriction restriction, TileIndex goal = INVALID_TILE, bool allow_runway_crossing = false)
+static bool CanTilesConnectStatic(const Station *st, TileIndex from, TileIndex to, const ModularAirportTileData *from_data, const ModularAirportTileData *to_data, TileIndex goal = INVALID_TILE, bool allow_runway_crossing = false, bool allow_parking_endpoints = false)
 {
 	if (from_data == nullptr || to_data == nullptr) return false;
 
@@ -253,19 +214,10 @@ static bool CanTilesConnect(const Station *st, TileIndex from, TileIndex to, con
 	/* Don't allow taxiing through buildings */
 	if (IsNonTaxiableBuilding(to_data->piece_type)) return false;
 
-	/* Helipads are not valid pavement for fixed-wing aircraft */
-	if (restriction == GroundPathRestriction::FixedWing && to != goal && IsModularHelipadPiece(to_data->piece_type)) {
+	/* Stands and helipads are parking tiles, never transit pavement: an aircraft may
+	 * start on one or arrive at its goal on one, never taxi across another. */
+	if (!allow_parking_endpoints && to != goal && IsParkingOnlyTile(to_data->piece_type)) {
 		return false;
-	}
-
-	/* Avoid claimed stands */
-	if (v != nullptr && IsParkingOnlyTile(to_data->piece_type) && to != v->tile && to != v->ground_path_goal) {
-		Tile t(to);
-		if (IsAirportTile(t) && HasAirportTileReservation(t) &&
-				GetModularAirportTileReservationOwner(to) != v->index &&
-				!IsModularReservationOwnerGone(to)) {
-			return false;
-		}
 	}
 
 	/* Explicit edge fences block movement in both directions */
@@ -278,16 +230,9 @@ static bool CanTilesConnect(const Station *st, TileIndex from, TileIndex to, con
 }
 
 /**
- * Get reachable neighbor tiles from a given tile.
- * @param st The station.
- * @param tile Current tile.
- * @param v The aircraft (optional, for stand avoidance).
- * @param restriction Aircraft-type restriction.
- * @param goal The pathfinder goal, if any.
- * @param allow_runway_crossing Whether the constrained runway-crossing fallback is active.
- * @return Vector of reachable neighbor tiles.
+ * Get statically reachable neighbor tiles from a given tile.
  */
-static std::vector<std::pair<TileIndex, const ModularAirportTileData *>> GetReachableNeighbors(const Station *st, TileIndex tile, const Aircraft *v, GroundPathRestriction restriction, TileIndex goal = INVALID_TILE, bool allow_runway_crossing = false)
+static std::vector<std::pair<TileIndex, const ModularAirportTileData *>> GetReachableNeighborsStatic(const Station *st, TileIndex tile, TileIndex goal = INVALID_TILE, bool allow_runway_crossing = false, bool allow_parking_endpoints = false)
 {
 	std::vector<std::pair<TileIndex, const ModularAirportTileData *>> neighbors;
 	neighbors.reserve(4);
@@ -305,7 +250,7 @@ static std::vector<std::pair<TileIndex, const ModularAirportTileData *>> GetReac
 		if (!IsAirport(t)) continue;
 
 		const ModularAirportTileData *nb_data = st->airport.GetModularTileData(neighbor);
-		if (CanTilesConnect(st, tile, neighbor, tile_data, nb_data, v, restriction, goal, allow_runway_crossing)) {
+		if (CanTilesConnectStatic(st, tile, neighbor, tile_data, nb_data, goal, allow_runway_crossing, allow_parking_endpoints)) {
 			neighbors.emplace_back(neighbor, nb_data);
 		}
 	}
@@ -313,11 +258,11 @@ static std::vector<std::pair<TileIndex, const ModularAirportTileData *>> GetReac
 	return neighbors;
 }
 
-std::vector<TileIndex> GetAirportGroundNeighbours(const Station *st, TileIndex tile, GroundPathRestriction restriction, TileIndex goal, bool allow_runway_crossing)
+std::vector<TileIndex> GetAirportGroundNeighbours(const Station *st, TileIndex tile, TileIndex goal, bool allow_runway_crossing, bool allow_parking_endpoints)
 {
 	std::vector<TileIndex> tiles;
 	if (st->airport.GetModularTileData(tile) == nullptr) return tiles;
-	for (const auto &[neighbour, data] : GetReachableNeighbors(st, tile, nullptr, restriction, goal, allow_runway_crossing)) {
+	for (const auto &[neighbour, data] : GetReachableNeighborsStatic(st, tile, goal, allow_runway_crossing, allow_parking_endpoints)) {
 		tiles.push_back(neighbour);
 	}
 	return tiles;
@@ -325,10 +270,6 @@ std::vector<TileIndex> GetAirportGroundNeighbours(const Station *st, TileIndex t
 
 /**
  * Reconstruct path from goal to start using parent pointers.
- * @param parents Map of tile -> parent tile.
- * @param start Starting tile.
- * @param goal Goal tile.
- * @return Path from start to goal.
  */
 static std::vector<TileIndex> ReconstructPath(const std::unordered_map<uint64_t, uint64_t> &parents, uint64_t start_state, uint64_t goal_state)
 {
@@ -343,7 +284,6 @@ static std::vector<TileIndex> ReconstructPath(const std::unordered_map<uint64_t,
 	}
 	path.push_back(TileIndex(static_cast<uint32_t>(start_state)));
 
-	/* Reverse to get path from start to goal */
 	std::reverse(path.begin(), path.end());
 	return path;
 }
@@ -361,12 +301,6 @@ static int GetGroundStepCost(const ModularAirportTileData *nb_data, TileIndex ne
 			default: break;
 		}
 
-		/* Stands are valid transit nodes, but prefer not routing through
-		 * unrelated stands when alternatives exist. */
-		if (neighbor != goal && IsParkingOnlyTile(nb_data->piece_type)) {
-			move_cost += PASS_THROUGH_STAND_PENALTY;
-		}
-
 		/* In crossing fallback mode, strongly prefer non-runway alternatives. */
 		if (allow_runway_crossing && neighbor != goal && IsModularRunwayPiece(nb_data->piece_type)) {
 			move_cost += 8;
@@ -376,198 +310,173 @@ static int GetGroundStepCost(const ModularAirportTileData *nb_data, TileIndex ne
 }
 
 /**
- * Find a ground path from start to goal within an airport using A* algorithm.
- * @param st The station containing the airport.
- * @param start Starting tile.
- * @param goal Goal tile.
- * @param v The aircraft (optional, for reservation checking).
- * @param allow_runway_goal_crossing Allow crossing-fallback paths when the goal is a runway.
- * @param update_cache Whether the crossing-required cache may be written.
- * @param restriction Aircraft-type restriction; pass one explicitly when @p v is nullptr.
- * @param avoid_tiles Tiles to avoid within the reservation horizon.
- * @param is_departure Whether the route is for a departing aircraft (scopes safe stops for @p avoid_tiles).
- * @return The path result.
+ * Validate common inputs for ground pathfinding.
+ * @return True if inputs are valid (sets @p trivial_result when start == goal).
  */
-AirportGroundPath FindAirportGroundPath(const Station *st, TileIndex start, TileIndex goal, const Aircraft *v, bool allow_runway_goal_crossing, bool update_cache, GroundPathRestriction restriction, std::span<const TileIndex> avoid_tiles, bool is_departure)
+static bool ValidateGroundPathInputs(const Station *st, TileIndex start, TileIndex goal, AirportGroundPath &trivial_result, bool &is_trivial)
 {
-	if (restriction == GroundPathRestriction::FromAircraft) restriction = GetGroundPathRestriction(v);
+	is_trivial = false;
+	if (st == nullptr || !IsValidTile(start) || !IsValidTile(goal)) return false;
+	if (!st->TileBelongsToAirport(start) || !st->TileBelongsToAirport(goal)) return false;
+	if (!st->airport.blocks.Test(AirportBlock::Modular)) return false;
 
-	/* A restricted run answers a different question than the cache stores. The cache is
-	 * keyed on (start, goal, restriction) only and is *saved*, so letting an avoid-set
-	 * failure write it would teach "this pair needs a runway crossing" permanently, on
-	 * the strength of a ban that applied for one tick. Neither read nor write here. */
-	const bool cacheable = avoid_tiles.empty();
-	update_cache = update_cache && cacheable;
+	if (start == goal) {
+		trivial_result.tiles.push_back(start);
+		trivial_result.cost = 0;
+		trivial_result.found = true;
+		is_trivial = true;
+	}
+	return true;
+}
 
+/**
+ * Core A* search over the static tile graph, optionally with a dynamic horizon-scoped avoid set.
+ *
+ * When @p avoid_tiles is non-empty, the avoid set is scoped to the reservation horizon:
+ * BuildForwardReservationPlan stops claiming at the first safe stop after the start,
+ * so a tile the route only touches beyond that point is never claimed and is not an obstacle.
+ * Search state is therefore (tile, has the route reached a safe stop yet). With an empty
+ * avoid set the horizon flag is never set.
+ */
+static AirportGroundPath RunAirportGroundAStar(const Station *st, TileIndex start, TileIndex goal, bool allow_runway_crossing, std::span<const TileIndex> avoid_tiles, bool is_departure)
+{
+	const bool track_horizon = !avoid_tiles.empty();
 	const auto is_avoided = [&avoid_tiles](TileIndex tile) {
 		return std::find(avoid_tiles.begin(), avoid_tiles.end(), tile) != avoid_tiles.end();
 	};
-
-	/* The avoid-set is scoped to the reservation horizon, not the whole route.
-	 * BuildForwardReservationPlan stops claiming at the first safe stop after the start,
-	 * so a tile the route only touches beyond that point is never claimed and is not an
-	 * obstacle. Banning it for the whole route would discard exactly the alternative the
-	 * ban exists to find: where the shortest route is blocked at A, a route that queues
-	 * on a one-way tile first and only reaches A later is reservable right now.
-	 *
-	 * Search state is therefore (tile, has the route reached a safe stop yet). With an
-	 * empty avoid-set the flag is never set, so the state space, tie-break order and
-	 * results are bit-identical to a plain tile-keyed search. */
-	const bool track_horizon = !avoid_tiles.empty();
 	const auto state_key = [](TileIndex tile, bool passed) -> uint64_t {
 		return static_cast<uint64_t>(tile.base()) | (passed ? (1ULL << 32) : 0ULL);
 	};
 
-	/* Validate inputs */
-	if (st == nullptr || !IsValidTile(start) || !IsValidTile(goal)) {
-		return AirportGroundPath{};
-	}
+	AirportGroundPath result;
+	std::priority_queue<PathNode, std::vector<PathNode>, std::greater<PathNode>> open_set;
+	std::unordered_map<uint64_t, int> g_costs;
+	std::unordered_map<uint64_t, uint64_t> parents;
+	uint32_t sequence = 0;
+	const uint64_t start_state = state_key(start, false);
 
-	if (!st->TileBelongsToAirport(start) || !st->TileBelongsToAirport(goal)) {
-		return AirportGroundPath{};
-	}
+	/* Prevent revisits on the candidate route itself when tracking the horizon flag. */
+	const auto current_path_contains = [&](uint64_t current_state, TileIndex tile) {
+		while (true) {
+			if (TileIndex(static_cast<uint32_t>(current_state & 0xFFFFFFFFULL)) == tile) return true;
+			if (current_state == start_state) return false;
+			auto it = parents.find(current_state);
+			if (it == parents.end()) return false;
+			current_state = it->second;
+		}
+	};
 
-	/* Check if modular airport */
-	if (!st->airport.blocks.Test(AirportBlock::Modular)) {
-		return AirportGroundPath{};
-	}
+	const int h_start = DistanceManhattan(start, goal);
+	open_set.emplace(start, 0, h_start, sequence++, false);
+	g_costs[start_state] = 0;
 
-	/* If start == goal, return immediate success */
-	if (start == goal) {
-		AirportGroundPath result;
-		result.tiles.push_back(start);
-		result.cost = 0;
-		result.found = true;
-		return result;
-	}
+	int iterations = 0;
+	while (!open_set.empty() && iterations < MAX_PATHFINDER_ITERATIONS) {
+		PathNode current = open_set.top();
+		open_set.pop();
 
-	auto run_pathfind = [&](bool allow_runway_crossing, bool use_vehicle_stand_avoidance = true) {
-		const Aircraft *path_v = use_vehicle_stand_avoidance ? v : nullptr;
-		AirportGroundPath result;
+		const uint64_t current_state = state_key(current.tile, current.passed_safe_stop);
+		auto best = g_costs.find(current_state);
+		if (best == g_costs.end() || current.g_cost != best->second) continue;
 
-		std::priority_queue<PathNode, std::vector<PathNode>, std::greater<PathNode>> open_set;
-		std::unordered_map<uint64_t, int> g_costs;
-		std::unordered_map<uint64_t, uint64_t> parents;
-		uint32_t sequence = 0;
-		const uint64_t start_state = state_key(start, false);
+		iterations++;
 
-		/* Prevent revisits on the candidate route itself. The horizon flag makes two
-		 * states for one physical tile, so the ordinary g-cost check cannot detect a
-		 * route that reaches a tile before a safe stop and returns to it afterwards.
-		 * Do not close the opposite state globally: a distinct, non-revisiting route
-		 * may legitimately merge there after reaching a safe stop. */
-		const auto current_path_contains = [&](uint64_t current_state, TileIndex tile) {
-			while (true) {
-				if (TileIndex(static_cast<uint32_t>(current_state & 0xFFFFFFFFULL)) == tile) return true;
-				if (current_state == start_state) return false;
-				auto it = parents.find(current_state);
-				if (it == parents.end()) return false;
-				current_state = it->second;
-			}
-		};
-
-		int h_start = DistanceManhattan(start, goal);
-		open_set.emplace(start, 0, h_start, sequence++, false);
-		g_costs[start_state] = 0;
-
-		int iterations = 0;
-		while (!open_set.empty() && iterations < MAX_PATHFINDER_ITERATIONS) {
-			iterations++;
-
-			PathNode current = open_set.top();
-			open_set.pop();
-			const uint64_t current_state = state_key(current.tile, current.passed_safe_stop);
+		if (current.tile == goal) {
+			result.tiles = ReconstructPath(parents, start_state, state_key(goal, current.passed_safe_stop));
 			if (track_horizon) {
-				auto best = g_costs.find(current_state);
-				if (best == g_costs.end() || current.g_cost != best->second) continue;
-			}
-
-			if (current.tile == goal) {
-				result.tiles = ReconstructPath(parents, start_state,
-						state_key(goal, current.passed_safe_stop));
-				/* Guard the invariant rather than trust it: a revisiting route is never
-				 * correct, and callers treat "not found" as "wait on the direct route",
-				 * which is the safe answer. */
-				if (track_horizon) {
-					std::vector<TileIndex> sorted = result.tiles;
-					std::sort(sorted.begin(), sorted.end());
-					if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) {
-						return AirportGroundPath{};
-					}
-				}
-				result.cost = current.g_cost;
-				result.found = true;
-				return result;
-			}
-
-			auto neighbors = GetReachableNeighbors(st, current.tile, path_v, restriction, goal, allow_runway_crossing);
-			for (const auto &[neighbor, nb_data] : neighbors) {
-				/* Inside the horizon the ban applies; past the first safe stop it lifts. */
-				if (track_horizon && !current.passed_safe_stop && is_avoided(neighbor)) continue;
-				if (track_horizon && current_path_contains(current_state, neighbor)) continue;
-				const bool neighbor_passed = track_horizon &&
-						(current.passed_safe_stop || IsModularSafeStopTile(st, neighbor, goal, is_departure));
-				const int move_cost = GetGroundStepCost(nb_data, neighbor, goal, allow_runway_crossing);
-
-				int tentative_g = current.g_cost + move_cost;
-				const uint64_t neighbor_state = state_key(neighbor, neighbor_passed);
-				auto it = g_costs.find(neighbor_state);
-				if (it == g_costs.end() || tentative_g < it->second) {
-					g_costs[neighbor_state] = tentative_g;
-					parents[neighbor_state] = state_key(current.tile, current.passed_safe_stop);
-
-					int h = DistanceManhattan(neighbor, goal);
-					open_set.emplace(neighbor, tentative_g, tentative_g + h, sequence++, neighbor_passed);
+				std::vector<TileIndex> sorted = result.tiles;
+				std::sort(sorted.begin(), sorted.end());
+				if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) {
+					return AirportGroundPath{};
 				}
 			}
+			result.cost = current.g_cost;
+			result.found = true;
+			return result;
 		}
 
-		return result;
-	};
+		auto neighbors = GetReachableNeighborsStatic(st, current.tile, goal, allow_runway_crossing);
+		for (const auto &[neighbor, nb_data] : neighbors) {
+			if (track_horizon && !current.passed_safe_stop && is_avoided(neighbor)) continue;
+			if (track_horizon && current_path_contains(current_state, neighbor)) continue;
+			const bool neighbor_passed = track_horizon &&
+					(current.passed_safe_stop || IsModularSafeStopTile(st, neighbor, goal, is_departure));
+			const int move_cost = GetGroundStepCost(nb_data, neighbor, goal, allow_runway_crossing);
+
+			const int tentative_g = current.g_cost + move_cost;
+			const uint64_t neighbor_state = state_key(neighbor, neighbor_passed);
+			auto it = g_costs.find(neighbor_state);
+			if (it == g_costs.end() || tentative_g < it->second) {
+				g_costs[neighbor_state] = tentative_g;
+				parents[neighbor_state] = current_state;
+
+				const int h = DistanceManhattan(neighbor, goal);
+				open_set.emplace(neighbor, tentative_g, tentative_g + h, sequence++, neighbor_passed);
+			}
+		}
+	}
+
+	return result;
+}
+
+AirportGroundPath FindStaticAirportGroundPath(const Station *st, TileIndex start, TileIndex goal, bool allow_runway_goal_crossing)
+{
+	AirportGroundPath trivial;
+	bool is_trivial = false;
+	if (!ValidateGroundPathInputs(st, start, goal, trivial, is_trivial)) return AirportGroundPath{};
+	if (is_trivial) return trivial;
 
 	const ModularAirportTileData *goal_data = st->airport.GetModularTileData(goal);
 	const bool goal_is_runway = (goal_data != nullptr && IsModularRunwayPiece(goal_data->piece_type));
-	const uint64_t crossing_key = BuildCrossingCacheKey(start, goal, restriction);
-	const bool prefer_crossing = cacheable && !goal_is_runway && HasCrossingCacheKey(crossing_key);
+	const uint64_t crossing_key = BuildCrossingCacheKey(start, goal);
+	auto &cache = st->airport.modular_crossing_required_cache;
 
-	/* Learned crossing-required pair: go straight to crossing-capable pass.
-	 * This cache is saved because it changes live path choices. Diagnostic
-	 * probes (update_cache=false) read the learned preference but never write,
-	 * so unsaved rate-limit gating cannot diverge cache state across MP clients. */
-	if (prefer_crossing) {
-		AirportGroundPath cached_crossing = run_pathfind(true);
+	/* Transparent per-Airport static crossing cache: cleared by MarkLayoutDirty() and
+	 * populated strictly for non-runway goals where static strict routing failed and
+	 * crossing succeeded. Skipping the strict pass on a cache hit always returns the
+	 * exact same path and cost as running strict -> crossing from scratch. */
+	if (!goal_is_runway && HasCrossingCacheKey(cache, crossing_key)) {
+		AirportGroundPath cached_crossing = RunAirportGroundAStar(st, start, goal, true, {}, false);
 		if (cached_crossing.found) return cached_crossing;
-		if (update_cache) EraseCrossingCacheKey(crossing_key);
+		EraseCrossingCacheKey(cache, crossing_key);
 	}
 
 	/* First pass: strict mode blocks non-goal runway entry from taxi/apron tiles. */
-	AirportGroundPath strict = run_pathfind(false);
-	if (strict.found) {
-		if (update_cache) EraseCrossingCacheKey(crossing_key);
-		return strict;
-	}
+	AirportGroundPath strict = RunAirportGroundAStar(st, start, goal, false, {}, false);
+	if (strict.found) return strict;
 
-	/* For runway goals, only allow crossing fallback when explicitly requested.
-	 * Without this gate, crossing paths to runways get selected over temporarily-blocked
-	 * non-crossing paths, adding unnecessary runway contention. */
+	/* For runway goals, only allow crossing fallback when explicitly requested. */
 	if (goal_is_runway && !allow_runway_goal_crossing) return strict;
 
 	/* Fallback: allow constrained perpendicular runway crossing. */
-	AirportGroundPath crossing = run_pathfind(true);
-	if (crossing.found && update_cache) {
-		/* Only teach the saved crossing cache when strict routing fails by static layout
-		 * topology alone -- never when strict failed only because an intermediate stand
-		 * was transiently occupied by another aircraft. */
-		const bool layout_requires_crossing = (v == nullptr) || !run_pathfind(false, false).found;
-		if (layout_requires_crossing) {
-			const bool is_new_pair = InsertCrossingCacheKey(crossing_key);
-			if (is_new_pair) {
-				Debug(Facility::Misc, Severity::Warning, "[ModAp] pathfind-crossing-required: from={} to={} cost={} strict_failed",
-					start.base(), goal.base(), crossing.cost);
-			}
+	AirportGroundPath crossing = RunAirportGroundAStar(st, start, goal, true, {}, false);
+	if (crossing.found && !goal_is_runway) {
+		if (InsertCrossingCacheKey(cache, crossing_key)) {
+			Debug(Facility::Misc, Severity::Warning, "[ModAp] pathfind-crossing-required: from={} to={} cost={} strict_failed",
+				start.base(), goal.base(), crossing.cost);
 		}
 	}
 	return crossing;
+}
+
+AirportGroundPath FindDynamicAirportGroundPath(const Station *st, TileIndex start, TileIndex goal, std::span<const TileIndex> avoid_tiles, bool is_departure, bool allow_runway_goal_crossing)
+{
+	AirportGroundPath trivial;
+	bool is_trivial = false;
+	if (!ValidateGroundPathInputs(st, start, goal, trivial, is_trivial)) return AirportGroundPath{};
+	if (is_trivial) return trivial;
+
+	/* Dynamic searches depend on transient live-aircraft avoid sets, so they never
+	 * read or write the static per-Airport crossing-required cache. */
+	const ModularAirportTileData *goal_data = st->airport.GetModularTileData(goal);
+	const bool goal_is_runway = (goal_data != nullptr && IsModularRunwayPiece(goal_data->piece_type));
+
+	AirportGroundPath strict = RunAirportGroundAStar(st, start, goal, false, avoid_tiles, is_departure);
+	if (strict.found) return strict;
+
+	if (goal_is_runway && !allow_runway_goal_crossing) return strict;
+
+	return RunAirportGroundAStar(st, start, goal, true, avoid_tiles, is_departure);
 }
 
 namespace {
@@ -579,9 +488,8 @@ struct ShortestPathDag {
 	bool found = false;
 };
 
-ShortestPathDag BuildShortestPathDag(const Station *st, TileIndex start, TileIndex goal, bool allow_runway_crossing, GroundPathRestriction restriction, bool avoid_other_stands)
+ShortestPathDag BuildShortestPathDag(const Station *st, TileIndex start, TileIndex goal, bool allow_runway_crossing)
 {
-	assert(restriction != GroundPathRestriction::FromAircraft);
 	ShortestPathDag dag;
 	if (st == nullptr || !IsValidTile(start) || !IsValidTile(goal)) return dag;
 	if (!st->TileBelongsToAirport(start) || !st->TileBelongsToAirport(goal)) return dag;
@@ -619,9 +527,7 @@ ShortestPathDag BuildShortestPathDag(const Station *st, TileIndex start, TileInd
 			continue;
 		}
 
-		for (const auto &[neighbor, nb_data] : GetReachableNeighbors(st, current.tile, nullptr, restriction, goal, allow_runway_crossing)) {
-			if (avoid_other_stands && neighbor != goal && IsParkingOnlyTile(nb_data->piece_type)) continue;
-
+		for (const auto &[neighbor, nb_data] : GetReachableNeighborsStatic(st, current.tile, goal, allow_runway_crossing)) {
 			const int tentative_g = current.g_cost + GetGroundStepCost(nb_data, neighbor, goal, allow_runway_crossing);
 			if (tentative_g > dag.goal_cost) continue;
 
@@ -644,9 +550,9 @@ ShortestPathDag BuildShortestPathDag(const Station *st, TileIndex start, TileInd
 
 } // namespace
 
-bool CollectShortestPathOneWayTiles(const Station *st, TileIndex start, TileIndex goal, bool allow_runway_crossing, GroundPathRestriction restriction, std::vector<TileIndex> &out, int *out_cost, bool avoid_other_stands)
+bool CollectShortestPathOneWayTiles(const Station *st, TileIndex start, TileIndex goal, bool allow_runway_crossing, std::vector<TileIndex> &out, int *out_cost)
 {
-	const ShortestPathDag dag = BuildShortestPathDag(st, start, goal, allow_runway_crossing, restriction, avoid_other_stands);
+	const ShortestPathDag dag = BuildShortestPathDag(st, start, goal, allow_runway_crossing);
 	if (!dag.found) return false;
 	if (out_cost != nullptr) *out_cost = dag.goal_cost;
 
@@ -665,9 +571,9 @@ bool CollectShortestPathOneWayTiles(const Station *st, TileIndex start, TileInde
 	return true;
 }
 
-bool CollectShortestPathOneWayQueueEdges(const Station *st, TileIndex start, TileIndex goal, bool allow_runway_crossing, GroundPathRestriction restriction, bool is_departure, bool avoid_other_stands, ShortestPathQueueEdges &out, int *out_cost)
+bool CollectShortestPathOneWayQueueEdges(const Station *st, TileIndex start, TileIndex goal, bool allow_runway_crossing, bool is_departure, ShortestPathQueueEdges &out, int *out_cost)
 {
-	const ShortestPathDag dag = BuildShortestPathDag(st, start, goal, allow_runway_crossing, restriction, avoid_other_stands);
+	const ShortestPathDag dag = BuildShortestPathDag(st, start, goal, allow_runway_crossing);
 	if (!dag.found) return false;
 	if (out_cost != nullptr) *out_cost = dag.goal_cost;
 
@@ -730,7 +636,7 @@ bool CollectShortestPathOneWayQueueEdges(const Station *st, TileIndex start, Til
 }
 
 /**
- * Whether a stored route can still be driven on the layout as it is now.
+ * Whether a stored route can still be driven on the static layout as it is now.
  *
  * A route is computed once and then walked for many ticks, and the player may edit the
  * airport in between: demolish a tile ahead, retype it into a building, or fence an
@@ -738,22 +644,14 @@ bool CollectShortestPathOneWayQueueEdges(const Station *st, TileIndex start, Til
  * left the layout is neither reserved nor occupied, so a forward plan through it
  * validates -- which is why the movement code asks this before trusting a route.
  *
- * Deliberately a layout question only: every tile from @p from onward must still be a
+ * Deliberately a static layout question only: every tile from @p from onward must still be a
  * tile of @p st's layout, and every step must still be a connection the pathfinder would
- * make in its most permissive (crossing-allowed) mode. Occupancy and reservations are
- * left to the reservation code, so @p v contributes only its type restriction.
- *
- * @param st The station the route runs through.
- * @param tiles The route.
- * @param from Index of the first tile not yet traversed; tiles before it are not checked.
- * @param v The aircraft walking the route, or nullptr for no type restriction.
- * @return True if the route from @p from onward is still walkable.
+ * make in its most permissive (crossing-allowed) mode.
  */
-bool IsAirportGroundRouteTraversable(const Station *st, std::span<const TileIndex> tiles, size_t from, const Aircraft *v)
+bool IsAirportGroundRouteTraversable(const Station *st, std::span<const TileIndex> tiles, size_t from)
 {
 	if (st == nullptr || from >= tiles.size()) return false;
 
-	const GroundPathRestriction restriction = GetGroundPathRestriction(v);
 	const TileIndex goal = tiles.back();
 
 	const ModularAirportTileData *prev_data = nullptr;
@@ -762,18 +660,12 @@ bool IsAirportGroundRouteTraversable(const Station *st, std::span<const TileInde
 		if (!IsValidTile(tile) || !st->TileBelongsToAirport(tile)) return false;
 		const ModularAirportTileData *data = st->airport.GetModularTileData(tile);
 		if (data == nullptr) return false;
-		if (i > from && !CanTilesConnect(st, tiles[i - 1], tile, prev_data, data, nullptr, restriction, goal, true)) return false;
+		if (i > from && !CanTilesConnectStatic(st, tiles[i - 1], tile, prev_data, data, goal, true)) return false;
 		prev_data = data;
 	}
 	return true;
 }
 
-/**
- * Check if a tile is a one-way taxiway tile.
- * @param st The station.
- * @param tile The tile to check.
- * @return True if the tile is a taxiway piece with one_way_taxi set.
- */
 bool IsOneWayTaxiTile(const Station *st, TileIndex tile)
 {
 	const ModularAirportTileData *data = st->airport.GetModularTileData(tile);
@@ -781,12 +673,6 @@ bool IsOneWayTaxiTile(const Station *st, TileIndex tile)
 	return IsTaxiwayPiece(data->piece_type) && data->one_way_taxi;
 }
 
-/**
- * Classify a tile within an airport path into a segment type.
- * @param st The station.
- * @param tile The tile to classify.
- * @return The segment type for this tile.
- */
 static TaxiSegmentType ClassifyTile(const Station *st, TileIndex tile)
 {
 	const ModularAirportTileData *data = st->airport.GetModularTileData(tile);
@@ -797,12 +683,6 @@ static TaxiSegmentType ClassifyTile(const Station *st, TileIndex tile)
 	return TaxiSegmentType::FreeMove;
 }
 
-/**
- * Walk a path and group consecutive same-type tiles into segments.
- * @param st The station.
- * @param tiles The path tiles.
- * @return Vector of classified segments.
- */
 std::vector<TaxiSegment> ClassifyTaxiSegments(const Station *st, const std::vector<TileIndex> &tiles)
 {
 	std::vector<TaxiSegment> segments;
@@ -819,28 +699,29 @@ std::vector<TaxiSegment> ClassifyTaxiSegments(const Station *st, const std::vect
 			seg_start = i;
 		}
 	}
-	/* Close the last segment */
 	segments.push_back({current_type, static_cast<uint16_t>(seg_start), static_cast<uint16_t>(tiles.size() - 1)});
 
 	return segments;
 }
 
-/**
- * Build a classified taxi path from start to goal.
- * Calls A* pathfinder (topology only) then classifies tiles into segments.
- * @param st The station containing the airport.
- * @param start Starting tile.
- * @param goal Goal tile.
- * @param v The aircraft (optional, for stand avoidance).
- * @param allow_runway_goal_crossing Allow crossing-fallback paths when the goal is a runway.
- * @param restriction Aircraft-type restriction; pass one explicitly when @p v is nullptr.
- * @return A TaxiPath with tiles and segments filled in.
- */
-TaxiPath BuildTaxiPath(const Station *st, TileIndex start, TileIndex goal, const Aircraft *v, bool allow_runway_goal_crossing, GroundPathRestriction restriction, std::span<const TileIndex> avoid_tiles, bool is_departure)
+TaxiPath BuildStaticTaxiPath(const Station *st, TileIndex start, TileIndex goal, bool allow_runway_goal_crossing)
 {
 	TaxiPath result;
 
-	AirportGroundPath path = FindAirportGroundPath(st, start, goal, v, allow_runway_goal_crossing, true, restriction, avoid_tiles, is_departure);
+	AirportGroundPath path = FindStaticAirportGroundPath(st, start, goal, allow_runway_goal_crossing);
+	if (!path.found) return result;
+
+	result.tiles = std::move(path.tiles);
+	result.segments = ClassifyTaxiSegments(st, result.tiles);
+	result.valid = true;
+	return result;
+}
+
+TaxiPath BuildDynamicTaxiPath(const Station *st, TileIndex start, TileIndex goal, std::span<const TileIndex> avoid_tiles, bool is_departure, bool allow_runway_goal_crossing)
+{
+	TaxiPath result;
+
+	AirportGroundPath path = FindDynamicAirportGroundPath(st, start, goal, avoid_tiles, is_departure, allow_runway_goal_crossing);
 	if (!path.found) return result;
 
 	result.tiles = std::move(path.tiles);

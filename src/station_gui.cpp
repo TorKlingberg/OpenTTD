@@ -2063,7 +2063,6 @@ struct StationViewWindow : public Window {
 			auto any = [&issues](ModularLayoutProblem problem) {
 				return std::ranges::any_of(issues, [problem](const ModularLayoutIssue &issue) { return issue.problem == problem; });
 			};
-			if (any(ModularLayoutProblem::BehindStand)) line(GetString(STR_STATION_MODULAR_AIRPORT_LAYOUT_BEHIND_STAND));
 			if (any(ModularLayoutProblem::QueueLoop)) line(GetString(STR_STATION_MODULAR_AIRPORT_LAYOUT_QUEUE_LOOP));
 			gap();
 		}

@@ -10,16 +10,11 @@
 #include "../stdafx.h"
 
 #include "saveload.h"
-#include "saveload_error.hpp"
 #include "newgrf_sl.h"
-
-#include "../airport_ground_pathfinder.h"
 
 #include "../safeguards.h"
 
-static const SaveLoad _modular_airport_crossing_path_cache_desc[] = {
-	SaveLoad::Vector<VarFileType::U64>("keys", SLE_GLOBAL_ADDRESS(_modular_airport_crossing_required_path_cache)),
-};
+extern void SlSkipArray();
 
 struct APIDChunkHandler : NewGRFMappingChunkHandler {
 	APIDChunkHandler() : NewGRFMappingChunkHandler("APID", _airport_mngr) {}
@@ -29,27 +24,14 @@ struct ATIDChunkHandler : NewGRFMappingChunkHandler {
 	ATIDChunkHandler() : NewGRFMappingChunkHandler("ATID", _airporttile_mngr) {}
 };
 
+/** Legacy crossing-required path cache chunk; now a transient per-Airport layout cache. */
 struct MACPChunkHandler : ChunkHandler {
-	MACPChunkHandler() : ChunkHandler("MACP", ChunkType::Table) {}
-
-	void Save() const override
-	{
-		NormalizeModularAirportCrossingPathCache();
-		SlTableHeader(_modular_airport_crossing_path_cache_desc);
-
-		SlSetArrayIndex(0);
-		SlGlobList(_modular_airport_crossing_path_cache_desc);
-	}
+	MACPChunkHandler() : ChunkHandler("MACP", ChunkType::ReadOnly) {}
 
 	void Load() const override
 	{
-		_modular_airport_crossing_required_path_cache.clear();
-		const std::vector<SaveLoad> slt = SlTableHeader(_modular_airport_crossing_path_cache_desc);
-
-		if (SlIterateArray() == -1) return;
-		SlGlobList(slt);
-		if (SlIterateArray() != -1) SlErrorCorrupt("Too many MACP entries");
-		NormalizeModularAirportCrossingPathCache();
+		SlTableHeader({});
+		SlSkipArray();
 	}
 };
 

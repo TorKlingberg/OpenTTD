@@ -447,24 +447,66 @@ static bool IsModularHeliParkableApron(const Station *st, const ModularAirportTi
 }
 
 /**
- * Whether some hangar on this airport can be reached from @p from by ground.
+ * Collect all tiles reachable on the static layout from @p from toward any non-runway target
+ * (layout-pure: no occupancy, no crossing cache, no iteration cap).
  *
- * Answers yes/no only, and probes with update_cache=false, because the path *cost* is
- * not usable for a layout-derived decision. FindAirportGroundPath consults the saved
- * crossing-required cache, which live traffic mutates: once a pair is learned, that pair
- * takes the crossing pass and reports a different cost for an unchanged layout. Ranking
- * candidates by cost would therefore depend on when the computation happened, and this
- * cache is recomputed lazily per client, so two clients could pick different tiles.
- * Reachability is free of that -- a hangar goal always falls through to the crossing pass,
- * so "found" is the same either way. Writing is suppressed for the same reason the
- * pathfinder's own probe convention suppresses it (see airport_ground_pathfinder.cpp):
- * a probe must not insert keys into saved state that no aircraft ever asked for.
+ * Stands and helipads may be entered as terminal goals (recorded in the returned set)
+ * but are never expanded as transit tiles, matching CanTilesConnectStatic.
+ * @param st The station.
+ * @param from Starting tile.
+ * @param avoid_non_dep_oneway When true, forbid passing through one-way tiles that are not
+ *                             departure-queue tiles (where arrivals may wait and block a
+ *                             departing helicopter).
+ * @return Set of reachable TileIndex::base() values (including @p from).
+ */
+static std::unordered_set<uint32_t> CollectHeliReachableNonRunway(const Station *st, TileIndex from, bool avoid_non_dep_oneway)
+{
+	std::unordered_set<uint32_t> seen{from.base()};
+	std::vector<TileIndex> open{from};
+	while (!open.empty()) {
+		const TileIndex cur = open.back();
+		open.pop_back();
+		for (TileIndex next : GetAirportGroundNeighbours(st, cur, INVALID_TILE, true, true)) {
+			if (avoid_non_dep_oneway && IsOneWayTaxiTile(st, next) && !IsModularDepartureQueueTile(st, next)) continue;
+			if (!seen.insert(next.base()).second) continue;
+			/* Stands and helipads are valid terminal destinations, never transit pavement. */
+			const ModularAirportTileData *nb_data = st->airport.GetModularTileData(next);
+			if (nb_data != nullptr && (IsModularStandPiece(nb_data->piece_type) || IsModularHelipadPiece(nb_data->piece_type))) continue;
+			open.push_back(next);
+		}
+	}
+	return seen;
+}
+
+/**
+ * Layout-pure ground reachability check to a specific target tile @p to
+ * (used for runway-end targets where @p to grants along-axis entry onto its runway).
+ */
+static bool CanHeliReachTile(const Station *st, TileIndex from, TileIndex to)
+{
+	if (from == to) return true;
+	std::unordered_set<uint32_t> seen{from.base()};
+	std::vector<TileIndex> open{from};
+	while (!open.empty()) {
+		const TileIndex cur = open.back();
+		open.pop_back();
+		for (TileIndex next : GetAirportGroundNeighbours(st, cur, to, true)) {
+			if (next == to) return true;
+			if (seen.insert(next.base()).second) open.push_back(next);
+		}
+	}
+	return false;
+}
+
+/**
+ * Whether some hangar on this airport can be reached from @p from by ground on the static layout.
+ * Pure layout BFS -- never touches the crossing cache or any iteration cap.
  */
 static bool IsModularHangarReachableFrom(const Station *st, TileIndex from)
 {
+	const std::unordered_set<uint32_t> reachable = CollectHeliReachableNonRunway(st, from, false);
 	for (const ModularAirportTileData &data : *st->airport.modular_tile_data) {
-		if (!IsModularHangarPiece(data.piece_type)) continue;
-		if (FindAirportGroundPath(st, from, data.tile, nullptr, false, false).found) return true;
+		if (IsModularHangarPiece(data.piece_type) && reachable.contains(data.tile.base())) return true;
 	}
 	return false;
 }
@@ -506,8 +548,7 @@ bool IsModularPadWithHangarAccess(const Station *st, TileIndex tile)
  * Where that is the case the pads are simply not usable for this trip, so
  * precompute a touchdown tile that *can* reach a hangar: the apron nearest one,
  * or failing that a stand. Layout-derived like the other computed heli tiles,
- * so it rides the same dirty flag -- which means every input must be layout-pure,
- * see IsModularHangarReachableFrom for the trap there.
+ * so it rides the same dirty flag and uses pure-layout BFS (IsModularHangarReachableFrom).
  *
  * Stays INVALID_TILE in every ordinary layout -- no helipads (the plain computed
  * heli tile already puts the helicopter on the taxi network), no hangar
@@ -571,53 +612,6 @@ static void ComputeModularHeliServiceTile(const Station *st)
 	Debug(Facility::Misc, Severity::Warning, "[ModAp] Station {} heli service tile: {} (no helipad reaches a hangar)",
 		st->index,
 		st->airport.modular_heli_service_tile == INVALID_TILE ? 0 : st->airport.modular_heli_service_tile.base());
-}
-
-/**
- * Collect all tiles reachable by a helicopter from @p from toward any non-runway target
- * (layout-pure: no occupancy, no crossing cache). Because GetAirportGroundNeighbours only
- * inspects @c goal when stepping onto a runway piece, passing INVALID_TILE produces the
- * exact graph shared by all non-runway targets (stands, hangars, aprons).
- * @param st The station.
- * @param from Starting tile.
- * @param avoid_non_dep_oneway When true, forbid passing through one-way tiles that are not
- *                             departure-queue tiles (where arrivals may wait and block a
- *                             departing helicopter).
- * @return Set of reachable TileIndex::base() values (including @p from).
- */
-static std::unordered_set<uint32_t> CollectHeliReachableNonRunway(const Station *st, TileIndex from, bool avoid_non_dep_oneway)
-{
-	std::unordered_set<uint32_t> seen{from.base()};
-	std::vector<TileIndex> open{from};
-	while (!open.empty()) {
-		const TileIndex cur = open.back();
-		open.pop_back();
-		for (TileIndex next : GetAirportGroundNeighbours(st, cur, GroundPathRestriction::None, INVALID_TILE, true)) {
-			if (avoid_non_dep_oneway && IsOneWayTaxiTile(st, next) && !IsModularDepartureQueueTile(st, next)) continue;
-			if (seen.insert(next.base()).second) open.push_back(next);
-		}
-	}
-	return seen;
-}
-
-/**
- * Layout-pure ground reachability check for helicopters to a specific target tile @p to
- * (used for runway-end targets where @p to grants along-axis entry onto its runway).
- */
-static bool CanHeliReachTile(const Station *st, TileIndex from, TileIndex to)
-{
-	if (from == to) return true;
-	std::unordered_set<uint32_t> seen{from.base()};
-	std::vector<TileIndex> open{from};
-	while (!open.empty()) {
-		const TileIndex cur = open.back();
-		open.pop_back();
-		for (TileIndex next : GetAirportGroundNeighbours(st, cur, GroundPathRestriction::None, to, true)) {
-			if (next == to) return true;
-			if (seen.insert(next.base()).second) open.push_back(next);
-		}
-	}
-	return false;
 }
 
 /**
