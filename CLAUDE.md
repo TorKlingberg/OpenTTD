@@ -143,7 +143,7 @@ the floor history, and the NoAI script regression are in `skills/regression_test
 
 ## Unit Testing
 
-Modular airport logic is verified by unit tests in `src/tests/test_modular_airport.cpp`. These cover pure logic (classification, rotations), map-dependent helpers, ground pathfinding (including stand avoidance), and reservation invariants.
+Modular airport logic is verified by unit tests in `src/tests/test_modular_airport.cpp`. These cover pure logic (classification, rotations), map-dependent helpers, ground pathfinding (including the ban on transiting stands and helipads), and reservation invariants.
 
 Run all unit tests:
 ```bash
@@ -171,7 +171,7 @@ Run only modular airport tests:
 | `src/aircraft_cmd.cpp` | Classic FTA state machine, event handlers, shared mechanics (`UpdateAircraftSpeed`, etc.). |
 | `src/aircraft.h` | Aircraft struct. Modular fields are under the `Modular airport ground pathfinding` comment block. |
 | `src/airport_ground_pathfinder.cpp` | A* ground pathfinder + segment classification |
-| `src/airport_ground_pathfinder.h` | `TaxiPath`, `TaxiSegment`, `TaxiSegmentType`, `BuildTaxiPath` |
+| `src/airport_ground_pathfinder.h` | `TaxiPath`, `TaxiSegment`, `TaxiSegmentType`, static (`FindStaticAirportGroundPath`, `BuildStaticTaxiPath`) and dynamic (`FindDynamicAirportGroundPath`, `BuildDynamicTaxiPath`) route builders |
 | `src/base_station_base.h` | `ModularAirportTileData` struct (per-tile metadata) |
 | `src/station_map.h`, `src/modular_airport_cmd.cpp` | Reservation flag helpers plus modular reservation owner helpers (`GetModularAirportTileReservationOwner`, etc.) |
 | `src/table/airporttile_ids.h` | `AirportTiles` enum: `APT_STAND`, `APT_APRON`, `APT_RUNWAY_*`, `APT_DEPOT_*`, etc. |
@@ -227,11 +227,13 @@ Notes:
 ## Saveload
 
 Per-tile modular metadata is primary state and is saved as such. Everything derived is saved
-too when it can change what the simulation does: the reservation vectors and the `MACP`
-crossing cache because map-level reservations are multiplayer game state,
-`modular_holding_wp_index` because it moves the aircraft, and both cached paths (`taxi_path`,
-`landing_chain_path`) because recomputing a route against newer reservation state can pick a
-different one than the server did.
+too when it can change what the simulation does: the reservation vectors because map-level
+reservations are multiplayer game state, `modular_holding_wp_index` because it moves the
+aircraft, and both cached paths (`taxi_path`, `landing_chain_path`) because recomputing a route
+against newer reservation state can pick a different one than the server did. The
+crossing-required path cache is deliberately *not* saved: it now lives on `Airport`, is a pure
+function of the layout, and a hit returns exactly what a fresh search would, so clients that
+start with it empty stay in sync. The old `MACP` chunk is read and discarded.
 
 **Nothing of this fork's goes into `SaveLoadVersion`** — that enum is upstream's and is merged
 verbatim. Fork features are versioned on their own axis in the `XVER` chunk
@@ -255,8 +257,8 @@ verbatim. Fork features are versioned on their own axis in the `XVER` chunk
 - Every command that changes what a tile is or how tiles connect (build, remove, upgrade, template, taxiway flags, edge fences) must end with `RefreshModularAircraftPathSegments(st)`: it reclassifies segments *and* drops stored routes the edit broke. A route through a demolished tile still passes reservation validation (the tile is neither reserved nor occupied), so without it an aircraft taxis off the airport and is stuck for good. See `modular_airports.md` (layout edits under a moving aircraft).
 - Building a piece is gated twice — the availability year, then `station.new_airport_graphics` for the pieces drawn from this fork's own bitmaps (decorations, the small hangar's closed-back views). Ask `GetModularPieceUnavailableReason(piece, rotation)`, never without a rotation and never by re-deriving it: `BuildModularAirportTile_Check`, the builder's greyed-out buttons and the script API all go through it so they cannot disagree. `CmdUpgradeModularAirportTile` is the one exception — its own inline check is year-only. Runtime mirrors of base-set sprites are deliberately not gated. `_settings_game` is all-false in the unit tests, so a test that builds a decoration must set the flag itself. See `skills/modular_editor.md`.
 - Layout-derived answers (catchment, noise, hangar presence, accepted aircraft types, large-safe runways, holding loop, heli tiles) are cached on `Airport`, and `MarkLayoutDirty()` is the only route a layout mutation may use. Any code that mutates `ModularAirportTileData` directly instead of going through the commands — tests especially — must call it, or the cached answer silently stays stale; when retyping a tile, mark dirty *after* the retype, since marking before it leaves a window where a read caches a pre-normalization answer. See `modular_airports.md` (per-airport modular state).
-- `FindAirportGroundPath` with `v=nullptr` ignores stand occupancy (topology only); with `v=aircraft` avoids occupied stands that aren't the goal.
-- Path cost has a non-goal stand/parking penalty (`+5`), so routes may prefer slightly longer taxiways over cutting through stands.
+- Ground routing is split in two. `FindStaticAirportGroundPath` / `BuildStaticTaxiPath` answer from the empty-airport layout alone and may use the per-`Airport` crossing-required cache; `FindDynamicAirportGroundPath` / `BuildDynamicTaxiPath` take a horizon-scoped avoid set of tiles other aircraft hold and never touch that cache. Never feed live occupancy into a static query.
+- Stands and helipads are never transit tiles: a route may start on one or end at its goal on one, never cross another, for any aircraft type. A stand or helipad reachable only through another one is simply unreachable; the layout check reports boxed-in stands and hangars as `Unreachable` / `NoWayOut`, but not helipads.
 - Ground routes are riddled with cost ties, and the A* expansion order silently decides which one wins — on at least 43% of routable queries there is an equal-cost, equal-length alternative. That choice is a throughput lever worth ~18% of `mass7-inair` between its best and worst setting, and nothing pulls it deliberately — see `skills/regression_testing.md`.
 - Runway flags (`RUF_LANDING`, `RUF_TAKEOFF`, `RUF_DIR_LOW`, `RUF_DIR_HIGH`) propagate to all tiles in a contiguous runway via `CmdSetRunwayFlags`.
 - Piece types and map gfx are different ID spaces above 73. In map gfx, `>= NEW_AIRPORTTILE_OFFSET` (74) means a NewGRF tile. In `piece_type`, 74-79 are the rotated hangars and NewGRF tiles start at `APT_END` (80), so test a piece against `APT_END`. Every modular map write goes through `GetModularAirportMapGfx` (rotated hangars become the SE variant, decorations become apron); branch drawing on the metadata, never the map gfx. See `modular_airports.md` (Shared tile layout overrides), including how NewGRF overrides treat these stand-ins.

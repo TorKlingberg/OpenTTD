@@ -62,7 +62,7 @@ Grouped by role. Modular code was split out of `station_cmd.cpp`; the split is t
 | `src/airport_template.cpp` / `.h` | Template JSON load/save, `AirportTemplate`, `AirportTemplateManager`. |
 | `src/saveload/station_sl.cpp` | `SlModularAirportTileData`. |
 | `src/saveload/vehicle_sl.cpp` | Aircraft modular fields. |
-| `src/saveload/airport_sl.cpp` | `MACP` chunk (crossing-required path cache). |
+| `src/saveload/airport_sl.cpp` | Retired `MACP` chunk: read from older savegames and discarded, never written. |
 | `src/saveload/extended_version_sl.h` / `.cpp` | Fork feature versioning: `XVER` chunk, `SlxFeature::ModularAirport`, `IsModularAirportSaveFeaturePresent`. |
 | `src/script/api/script_airport.cpp` / `.hpp` | Script API surface. |
 | `src/tests/test_modular_airport.cpp` | Unit tests. |
@@ -128,7 +128,7 @@ In `Airport` (`src/station_base.h`):
 - `modular_tile_data` — the tile vector (order is not stable; it is mutated by erase/push_back)
 - `modular_tile_index` + `modular_tile_index_dirty` — tile → vector index
 
-Everything else is a `mutable` lazily-computed cache with its own dirty bit:
+Everything else is a `mutable` lazily-computed cache, most with their own dirty bit:
 
 - `modular_holding_loop`
 - `modular_heli_landing_tile`, `modular_heli_takeoff_tile`, `modular_heli_service_tile`, `modular_hangar_reachable_pads`
@@ -139,6 +139,7 @@ Everything else is a `mutable` lazily-computed cache with its own dirty bit:
 - `modular_accepts_planes`, `modular_accepts_helicopters`
 - `modular_layout_issues` — what `CheckModularAirportLayout` found; read only by the station window's airport stats, never by game logic
 - `modular_departure_queue_tiles` -- sorted one-way tiles on shortest stand-exit routes (to takeoff ends and nearest hangars), safe stops only for departures
+- `modular_crossing_required_cache` -- sorted (start, goal) pairs whose static route needs a runway crossing; has no dirty bit, `MarkLayoutDirty()` simply clears it (see Pathfinding)
 
 **`Airport::MarkLayoutDirty()` invalidates all of them, and every layout mutation is expected to go through it.** Any code that mutates `ModularAirportTileData` directly instead of going through the commands — tests especially — must call it, or a cached answer silently stays stale. Retyping a tile is a layout change: mark dirty *after* the retype, or a read in the window before normalization caches the wrong answer.
 
@@ -271,21 +272,24 @@ Some buildings span several tiles and only make sense whole. `GetModularCompound
 
 ### Pathfinding
 
-`FindAirportGroundPath` (`src/airport_ground_pathfinder.cpp`) is A* across modular airport tiles. Connectivity comes from:
+Ground routing (`src/airport_ground_pathfinder.cpp`) is A* across modular airport tiles. Connectivity (`CanTilesConnectStatic`) is a pure function of the layout and comes from:
 
 - auto taxi directions (`CalculateAutoTaxiDirectionsForGfx`)
 - the optional user one-way restriction mask
 - runway axis checks and runway operation restrictions
 - explicit edge fences (`edge_block_mask`)
+- parking: stands and helipads may be a route's start or its goal, never a tile it passes over, whatever the aircraft type
 
-Cost: non-goal stand/parking tiles carry `PASS_THROUGH_STAND_PENALTY = 5`, so routes prefer slightly longer taxiways over cutting through unrelated stands.
+It never looks at aircraft positions, occupancy or reservations. A stand or helipad that can only be reached through another one is unreachable by ground. The layout check reports such a stand, or a hangar boxed in behind stands or helipads, as `Unreachable` / `NoWayOut`; it does not check helipad reachability, so a helipad boxed in by other helipads (one pad of the converted stock helistation, for instance) goes unreported and depot-bound helicopters instead use `modular_hangar_reachable_pads` (falling back to `modular_heli_service_tile` when no pad reaches a hangar).
 
-Two arguments matter for correctness:
+The entry points come in two families, kept strictly apart:
 
-- `v` — with `v == nullptr` the search ignores stand occupancy (topology only); with an aircraft it avoids occupied stands that aren't the goal.
-- `update_cache` — the crossing-required path cache (`_modular_airport_crossing_required_path_cache`) is game state. Diagnostic and debug probes must pass `false`, so that unsaved rate-limit gating cannot diverge the saved cache across multiplayer clients.
+- **Static** — `FindStaticAirportGroundPath` and `BuildStaticTaxiPath` route on the empty airport: a strict pass that does not cross runways, then, for non-runway goals (or runway goals with `allow_runway_goal_crossing`), a crossing-fallback pass. Pairs that needed the fallback are remembered in `Airport::modular_crossing_required_cache` so later queries skip the strict pass. Only non-runway goals are cached, and `MarkLayoutDirty()` clears it, so a hit returns exactly the path and cost a fresh search would. That is why it is safe for it to be unsaved and to fill differently on each client.
+- **Dynamic** — `FindDynamicAirportGroundPath` and `BuildDynamicTaxiPath` take an avoid set of tiles other aircraft hold, scoped to the reservation horizon (banned only until the route reaches its first safe stop). `FindReservableRoute` uses the static builder for its first attempt and the dynamic one for detours. Dynamic searches never read or write the crossing cache.
 
-`BuildTaxiPath` wraps the A* result and classifies it into segments.
+Layout-derived analysis that needs *every* optimal route rather than one tie-broken pick uses `CollectShortestPathOneWayTiles` and `CollectShortestPathOneWayQueueEdges`, which walk all equal-cost shortest static paths. `GetAirportGroundNeighbours` exposes the connection rule to callers that run their own graph walk.
+
+The `Build*TaxiPath` functions wrap the A* result and classify it into segments.
 
 ### Segment classes
 
@@ -474,14 +478,13 @@ Note that `MS_OK` means the layout meets the large-aircraft safety requirements 
 | What | Where |
 |------|-------|
 | Per-tile metadata, including `reservation_owner` | `SlModularAirportTileData`, `src/saveload/station_sl.cpp` |
-| Crossing-required ground-path cache | `MACP` chunk, `src/saveload/airport_sl.cpp` |
 | Aircraft modular state | `src/saveload/vehicle_sl.cpp` |
 
 Aircraft modular state **is** persisted: `taxi_path_index`, `taxi_current_segment`, `taxi_wait_counter`, `ground_path_goal`, `modular_landing_tile`, `modular_landing_goal`, `modular_ground_target`, `modular_takeoff_tile`, `modular_takeoff_progress`, `taxi_reserved_tiles`, `modular_runway_reservation`, `modular_holding_wp_index`, plus the structured contents of `taxi_path` and `landing_chain_path`.
 
 `SlVehicleAircraftPath` saves each path's presence, validity, tiles, and classified segment type/start/end data in `VEHS`, then reconstructs present paths as `unique_ptr`s on load. The pointer values themselves are never serialized. Older table saves simply omit these structured fields.
 
-The governing invariant: any state that affects aircraft movement, reservations, or path choices must be saved or deterministically rebuilt on load. Map-level reservation bits and the crossing cache both affect multiplayer game state, which is why they are persisted rather than recomputed.
+The governing invariant: any state that affects aircraft movement, reservations, or path choices must be saved or deterministically rebuilt on load. Map-level reservation bits affect multiplayer game state, which is why they are persisted rather than recomputed. The crossing-required path cache is the deliberate exception: it is a transparent, layout-pure shortcut (see Pathfinding), so it starts empty after a load. The `MACP` chunk that used to hold it is still read from older savegames and thrown away.
 
 ## Rotation Invariants (Critical)
 
@@ -497,7 +500,7 @@ These are the most common source of bugs.
 
 ## Testing
 
-Unit tests: `src/tests/test_modular_airport.cpp` covers classification, rotations, map-dependent helpers, ground pathfinding (including stand avoidance), reservation invariants, and the safety predicates.
+Unit tests: `src/tests/test_modular_airport.cpp` covers classification, rotations, map-dependent helpers, ground pathfinding (including the ban on transiting stands and helipads), reservation invariants, and the safety predicates.
 
 ```bash
 /Users/tor/ttd/OpenTTD/build/openttd_test "ModularAirport*"
